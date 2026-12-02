@@ -143,10 +143,20 @@ async function startRig(): Promise<{
 /** Collect bridge SSE messages until predicate matches or timeout. */
 async function collectSse(
   url: string,
-  opts: { until?: (msg: Record<string, unknown>) => boolean; max?: number; timeoutMs?: number } = {},
+  opts: {
+    until?: (msg: Record<string, unknown>) => boolean;
+    max?: number;
+    timeoutMs?: number;
+    onReady?: () => void;
+    onMessage?: (msg: Record<string, unknown>) => void;
+  } = {},
 ): Promise<Array<Record<string, unknown>>> {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 2000);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, opts.timeoutMs ?? 2000);
   const res = await fetch(url, { signal: controller.signal });
   const reader = res.body!.getReader();
   const decoder = new TextDecoder();
@@ -161,9 +171,12 @@ async function collectSse(
       while ((idx = buffer.indexOf("\n\n")) !== -1) {
         const raw = buffer.slice(0, idx);
         buffer = buffer.slice(idx + 2);
+        if (raw.trim() === ":ok") opts.onReady?.();
         for (const line of raw.split("\n")) {
           if (!line.startsWith("data:")) continue;
-          messages.push(JSON.parse(line.slice(5).trim()) as Record<string, unknown>);
+          const message = JSON.parse(line.slice(5).trim()) as Record<string, unknown>;
+          messages.push(message);
+          opts.onMessage?.(message);
         }
       }
       if (opts.until && messages.some(opts.until)) break;
@@ -174,6 +187,7 @@ async function collectSse(
     clearTimeout(timer);
     controller.abort();
   }
+  if (timedOut) throw new Error(`SSE collection timed out after ${opts.timeoutMs ?? 2000}ms`);
   return messages;
 }
 
@@ -502,6 +516,89 @@ test("text streaming rides message.part.delta events", async () => {
     const seen = await phase;
     const deltas = seen.filter((m) => m.type === "text_delta") as Array<{ text: string }>;
     assert.deepEqual(deltas.map((d) => d.text), ["hello", " world"]);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("current OpenChamber turn streams while open", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    rig.stub.setMessages([
+      { info: { id: "assistant-1", role: "assistant" }, parts: [{ type: "text", text: "streamed before completion" }] },
+    ]);
+    let ready!: () => void;
+    let delivered!: () => void;
+    const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
+    const firstDeltaDelivered = new Promise<void>((resolve) => (delivered = resolve));
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (m) => m.type === "result",
+      timeoutMs: 3000,
+      onReady: ready,
+      onMessage: (message) => {
+        if (message.type === "text_delta") delivered();
+      },
+    });
+    await Promise.race([
+      subscriberReady,
+      phase.then(() => {
+        throw new Error("subscriber ended before readiness");
+      }),
+    ]);
+    // A direct upstream turn: no bridge prompt request.
+    rig.stub.pushEvent({
+      id: "v2-start",
+      type: "session.execution.started",
+      data: { sessionID: "ses1" },
+    });
+    rig.stub.pushEvent({
+      id: "v2-delta",
+      type: "session.text.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-1", ordinal: 0, delta: "streamed before completion" },
+    });
+    rig.stub.pushEvent({
+      type: "session.text.delta",
+      data: { sessionID: "other-session", assistantMessageID: "other", ordinal: 0, delta: "wrong session" },
+    });
+    rig.stub.pushEvent({
+      type: "session.execution.started",
+      data: { sessionID: "other-session" },
+    });
+    rig.stub.pushEvent({
+      type: "session.reasoning.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-1", ordinal: 1, delta: "private reasoning" },
+    });
+    rig.stub.pushEvent({
+      type: "session.tool.input.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-1", ordinal: 2, delta: "private tool input" },
+    });
+    // Do not send completion until the subscriber has actually received text.
+    await Promise.race([
+      firstDeltaDelivered,
+      phase.then(() => {
+        throw new Error("subscriber ended before first text delta");
+      }),
+    ]);
+    rig.stub.pushEvent({
+      id: "v2-ended",
+      type: "session.text.ended",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-1", ordinal: 0, text: "streamed before completion" },
+    });
+    rig.stub.pushEvent({
+      id: "v2-success",
+      type: "session.execution.succeeded",
+      data: { sessionID: "ses1" },
+    });
+    const seen = await phase;
+    const types = seen.map((m) => m.type);
+    assert.deepEqual(types, ["status", "status", "text_delta", "status", "result"]);
+    assert.equal((seen.find((m) => m.type === "text_delta") as { text: string }).text, "streamed before completion");
+    assert.equal(seen.filter((m) => m.type === "text_delta").length, 1, "text end must not duplicate the delta");
+    assert.equal(types.indexOf("text_delta") < types.indexOf("result"), true);
+    assert.equal((seen.at(-1) as { text: string }).text, "streamed before completion");
+    assert.doesNotMatch(JSON.stringify(seen), /wrong session|private reasoning|private tool input/);
   } finally {
     await rig.close();
   }

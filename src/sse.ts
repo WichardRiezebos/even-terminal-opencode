@@ -25,11 +25,12 @@ export function createSseParser(onData: (data: string) => void): {
     push(chunk: string) {
       buffer += chunk;
       let idx: number;
-      while ((idx = buffer.indexOf("\n\n")) !== -1) {
+      while ((idx = buffer.search(/\r?\n\r?\n/)) !== -1) {
         const rawEvent = buffer.slice(0, idx);
-        buffer = buffer.slice(idx + 2);
+        const delimiter = buffer.slice(idx).match(/^\r?\n\r?\n/)?.[0] ?? "\n\n";
+        buffer = buffer.slice(idx + delimiter.length);
         const dataLines = rawEvent
-          .split("\n")
+          .split(/\r?\n/)
           .filter((line) => line.startsWith("data:"))
           .map((line) => line.slice(5).trimStart());
         if (dataLines.length > 0) onData(dataLines.join("\n"));
@@ -40,23 +41,7 @@ export function createSseParser(onData: (data: string) => void): {
 
 /** Normalizes an SSE data payload into an UpstreamEvent (or null to ignore). */
 export function parseUpstreamData(payload: string): UpstreamEvent | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(payload);
-  } catch {
-    return null;
-  }
-  if (typeof parsed !== "object" || parsed === null) return null;
-  const obj = parsed as Record<string, unknown>;
-  // /api/global/event wraps the bus event in { payload: {...} }
-  const inner = typeof obj.payload === "object" && obj.payload !== null ? obj.payload : obj;
-  const ev = inner as Record<string, unknown>;
-  if (typeof ev.type !== "string") return null;
-  return {
-    id: typeof ev.id === "string" ? ev.id : undefined,
-    type: ev.type,
-    properties: (ev.properties ?? {}) as Record<string, unknown>,
-  };
+  return parseUpstreamEvent(payload);
 }
 
 interface SseController {
@@ -132,9 +117,50 @@ export function parseUpstreamEvent(payload: string): UpstreamEvent | null {
   const inner = typeof obj.payload === "object" && obj.payload !== null ? obj.payload : obj;
   const ev = inner as Record<string, unknown>;
   if (typeof ev.type !== "string") return null;
-  return {
+  const data = record(ev.data);
+  const properties = record(ev.properties);
+  return normalizeOpenChamberEvent({
     id: typeof ev.id === "string" ? ev.id : undefined,
     type: ev.type,
-    properties: (ev.properties ?? {}) as Record<string, unknown>,
+    properties: Object.keys(properties).length ? properties : data,
+  });
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+}
+
+/** Explicitly adapt the public V2 event subset; unknown/private events stay inert. */
+function normalizeOpenChamberEvent(event: UpstreamEvent): UpstreamEvent | null {
+  const p = event.properties;
+  const sessionID = typeof p.sessionID === "string" && p.sessionID.trim() ? p.sessionID : "";
+  if (event.type === "session.execution.started") {
+    return sessionID ? { ...event, type: "session.status", properties: { sessionID, status: { type: "busy" } } } : null;
+  }
+  if (event.type === "session.execution.succeeded" || event.type === "session.execution.interrupted") {
+    if (!sessionID) return null;
+    if (event.type.endsWith("interrupted") && p.reason === "shutdown") return null;
+    return { ...event, type: "session.status", properties: { sessionID, status: { type: "idle" } } };
+  }
+  if (!event.type.startsWith("session.text.")) return event;
+  // Only public assistant text events are normalized. Other session.text
+  // variants may contain reasoning/tool input and must never become deltas.
+  if (!["session.text.started", "session.text.delta", "session.text.ended"].includes(event.type)) return null;
+  const messageID = typeof p.assistantMessageID === "string" && p.assistantMessageID.trim() ? p.assistantMessageID : "";
+  const ordinal = p.ordinal;
+  if (!sessionID || !messageID || typeof ordinal !== "number" || !Number.isSafeInteger(ordinal) || ordinal < 0) return null;
+  const partID = `${messageID}:${ordinal}`;
+  if (event.type === "session.text.delta") {
+    const delta = typeof p.delta === "string" ? p.delta : "";
+    return delta ? { ...event, type: "message.part.delta", properties: { sessionID, messageID, partID, field: "text", delta } } : null;
+  }
+  const text = event.type === "session.text.started" ? "" : p.text;
+  if (typeof text !== "string") return null;
+  return {
+    ...event,
+    type: "message.part.updated",
+    properties: { part: { sessionID, messageID, id: partID, type: "text", text } },
   };
 }

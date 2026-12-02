@@ -36,6 +36,62 @@ test("parseUpstreamEvent unwraps /api/global/event payloads and ignores junk", (
   assert.equal(parseUpstreamEvent('{"type":123}'), null);
 });
 
+test("SSE parser accepts split CRLF frames and V2 allowlisted event data", () => {
+  const seen: string[] = [];
+  const parser = createSseParser((data) => seen.push(data));
+  parser.push('data: {"id":"v2-id","type":"session.text.delta","data":{"sessionID":"s",');
+  parser.push('"assistantMessageID":"m","ordinal":2,"delta":"public"}}\r');
+  parser.push('\n\r\n');
+  assert.equal(seen.length, 1);
+  const event = parseUpstreamEvent(seen[0]!);
+  assert.equal(event?.id, "v2-id");
+  assert.equal(event?.type, "message.part.delta");
+  assert.deepEqual(event?.properties, {
+    sessionID: "s", messageID: "m", partID: "m:2", field: "text", delta: "public",
+  });
+  assert.equal(parseUpstreamEvent(JSON.stringify({
+    type: "session.reasoning.delta",
+    data: { sessionID: "s", assistantMessageID: "m", ordinal: 2, delta: "private" },
+  }))?.type, "session.reasoning.delta");
+  assert.equal(parseUpstreamEvent(JSON.stringify({
+    type: "session.tool.input.delta",
+    data: { sessionID: "s", assistantMessageID: "m", ordinal: 2, delta: "private tool input" },
+  }))?.type, "session.tool.input.delta");
+  assert.equal(parseUpstreamEvent(JSON.stringify({
+    type: "session.text.delta",
+    data: { sessionID: "s", ordinal: 2, delta: "missing message id" },
+  })), null);
+  const malformed = [
+    { sessionID: "s", assistantMessageID: "m", ordinal: "2", delta: "bad ordinal" },
+    { sessionID: "s", assistantMessageID: "m", ordinal: -1, delta: "negative ordinal" },
+    { sessionID: "s", assistantMessageID: "m", ordinal: 0.5, delta: "fractional ordinal" },
+    { sessionID: " ", assistantMessageID: "m", ordinal: 0, delta: "empty session" },
+    { sessionID: "s", assistantMessageID: "  ", ordinal: 0, delta: "empty message" },
+  ];
+  for (const data of malformed) {
+    assert.equal(parseUpstreamEvent(JSON.stringify({ type: "session.text.delta", data })), null);
+  }
+  assert.equal(parseUpstreamEvent(JSON.stringify({
+    type: "session.text.ended",
+    data: { sessionID: "s", assistantMessageID: "m", ordinal: 0 },
+  })), null, "text-ended requires a string, including when that string is empty");
+  const startedText = parseUpstreamEvent(JSON.stringify({
+    type: "session.text.started",
+    data: { sessionID: "s", assistantMessageID: "m", ordinal: 0, text: "must be ignored" },
+  }));
+  assert.deepEqual((startedText?.properties.part as { text: string }).text, "");
+  const started = parseUpstreamEvent(JSON.stringify({
+    type: "session.execution.started", data: { sessionID: "s" },
+  }));
+  assert.deepEqual(started?.properties.status, { type: "busy" });
+  assert.equal(parseUpstreamEvent(JSON.stringify({
+    type: "session.execution.interrupted", data: { sessionID: "s", reason: "shutdown" },
+  })), null);
+  assert.deepEqual(parseUpstreamEvent(JSON.stringify({
+    type: "session.execution.succeeded", data: { sessionID: "s" },
+  }))?.properties.status, { type: "idle" });
+});
+
 test("connectUpstream reconnects with backoff and dispatches events", async () => {
   const received: UpstreamEvent[] = [];
   let connections = 0;
