@@ -823,6 +823,67 @@ test("native prompts appear while open", async () => {
   }
 });
 
+test("native action tools stream while open", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    let ready!: () => void;
+    let started!: () => void;
+    const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
+    const toolStarted = new Promise<void>((resolve) => (started = resolve));
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (message) => message.type === "text_delta",
+      timeoutMs: 3000,
+      onReady: ready,
+      onMessage: (message) => {
+        if (message.type === "tool_start" && message.name === "shell") started();
+      },
+    });
+    const endedEarly = phase.then(() => { throw new Error("SSE ended before the native tool start"); });
+    await Promise.race([Promise.all([subscriberReady, rig.stub.waitEventReady()]), endedEarly]);
+    rig.stub.pushEvent({
+      id: "native-tool-prompt",
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: "tool-prompt", item: { type: "user", payload: { text: "Run an action" } } },
+    });
+    rig.stub.pushEvent({
+      id: "native-shell-start",
+      type: "session.tool.input.started",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-tool", id: "call-1", name: "shell", input: { command: "SECRET COMMAND" } },
+    });
+    rig.stub.pushEvent({
+      id: "native-other-session",
+      type: "session.tool.input.started",
+      data: { sessionID: "other-session", assistantMessageID: "other", id: "call-1", name: "patch", input: { patch: "OTHER PRIVATE" } },
+    });
+    await Promise.race([toolStarted, endedEarly]);
+    rig.stub.pushEvent({
+      id: "native-shell-success",
+      type: "session.tool.success",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-tool", id: "call-1", result: "SECRET RESULT" },
+    });
+    rig.stub.pushEvent({
+      id: "native-tool-reply",
+      type: "session.text.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-tool", ordinal: 0, delta: "Action completed" },
+    });
+    const seen = await phase;
+    assert.deepEqual(seen.filter((message) => message.type !== "status").map((message) => message.type),
+      ["user_prompt", "tool_start", "tool_end", "text_delta"]);
+    const cards = seen.filter((message) => message.type === "tool_start" || message.type === "tool_end");
+    assert.deepEqual(cards.map((message) => message.type), ["tool_start", "tool_end"]);
+    assert.equal(cards[0]!.name, "shell");
+    assert.equal(cards[1]!.name, "shell");
+    assert.equal(cards[0]!.toolId, cards[1]!.toolId);
+    assert.equal(cards[0]!.toolId, "native:tool:call-1");
+    assert.equal(cards[1]!.summary, "Completed");
+    assert.doesNotMatch(JSON.stringify(cards), /SECRET COMMAND|SECRET RESULT|OTHER PRIVATE|"(?:input|result|detail)"\s*:/);
+  } finally {
+    await rig.close();
+  }
+});
+
 test("native prompt echo is primary-only and distinct inbox IDs remain visible", async () => {
   const rig = await startRig(true);
   try {

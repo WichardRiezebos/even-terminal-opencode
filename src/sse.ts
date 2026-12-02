@@ -142,7 +142,7 @@ export function parseUpstreamEvent(payload: string): UpstreamEvent | null {
   const ev = inner as Record<string, unknown>;
   if (typeof ev.type !== "string") return null;
   // This is an internal normalized shape, never an accepted upstream event.
-  if (ev.type === "session.inbox.user_prompt") return null;
+  if (ev.type === "session.inbox.user_prompt" || ev.type === "native.tool.started" || ev.type === "native.tool.ended") return null;
   const data = record(ev.data);
   const properties = record(ev.properties);
   return normalizeOpenChamberEvent({
@@ -162,6 +162,10 @@ function record(value: unknown): Record<string, unknown> {
 function normalizeOpenChamberEvent(event: UpstreamEvent): UpstreamEvent | null {
   const p = event.properties;
   const sessionID = typeof p.sessionID === "string" && p.sessionID.trim() ? p.sessionID : "";
+  const boundedIdentity = (value: unknown): string =>
+    typeof value === "string" && value.trim() && value.length <= 256 ? value : "";
+  const boundedToolName = (value: unknown): string =>
+    typeof value === "string" && value.length <= 64 && /^[A-Za-z0-9_.-]+$/.test(value) ? value : "";
   if (event.type === "session.inbox.enqueued") {
     const inboxID = typeof p.inboxID === "string" && p.inboxID.trim() ? p.inboxID : "";
     const item = record(p.item);
@@ -177,6 +181,41 @@ function normalizeOpenChamberEvent(event: UpstreamEvent): UpstreamEvent | null {
     if (!sessionID) return null;
     if (event.type.endsWith("interrupted") && p.reason === "shutdown") return null;
     return { ...event, type: "session.status", properties: { sessionID, status: { type: "idle" } } };
+  }
+  if (event.type === "session.tool.input.started" || event.type === "session.tool.called") {
+    const toolUseID = boundedIdentity(p.id);
+    const name = boundedToolName(p.name);
+    if (!boundedIdentity(sessionID) || !toolUseID || (event.type.endsWith("started") && !name)) return null;
+    return { ...event, type: "native.tool.started", properties: { sessionID, toolUseID: `native:tool:${toolUseID}`, ...(name ? { name } : {}) } };
+  }
+  if (event.type === "session.tool.success" || event.type === "session.tool.failed") {
+    const toolUseID = boundedIdentity(p.id);
+    if (!boundedIdentity(sessionID) || !toolUseID) return null;
+    return {
+      ...event,
+      type: "native.tool.ended",
+      properties: { sessionID, toolUseID: `native:tool:${toolUseID}`, status: event.type.endsWith("failed") ? "failed" : "success" },
+    };
+  }
+  if (event.type === "session.shell.started" || event.type === "session.shell.ended") {
+    const shell = record(p.shell);
+    const shellID = boundedIdentity(shell.id);
+    if (!boundedIdentity(sessionID) || !shellID) return null;
+    return {
+      ...event,
+      type: event.type.endsWith("started") ? "native.tool.started" : "native.tool.ended",
+      properties: {
+        sessionID,
+        toolUseID: `native:shell:${shellID}`,
+        ...(event.type.endsWith("started")
+          ? { name: "shell" }
+          : {
+              status: typeof shell.signal === "string" && shell.signal
+                ? "failed"
+                : typeof shell.exit === "number" ? shell.exit === 0 ? "success" : "failed" : "finished",
+            }),
+      },
+    };
   }
   if (!event.type.startsWith("session.text.")) return event;
   // Only public assistant text events are normalized. Other session.text

@@ -142,6 +142,51 @@ test("native inbox events expose only validated capped plain user text", () => {
   assert.ok(!/[\uD800-\uDBFF]$/.test(text));
 });
 
+test("native tool events normalize exact public lifecycle types without payloads", () => {
+  const started = parseUpstreamEvent(JSON.stringify({
+    id: "tool-start",
+    type: "session.tool.input.started",
+    data: { sessionID: "s", assistantMessageID: "m", id: "c", name: "patch", input: { patch: "PRIVATE PATCH" } },
+  }));
+  assert.deepEqual(started?.properties, { sessionID: "s", toolUseID: "native:tool:c", name: "patch" });
+  const called = parseUpstreamEvent(JSON.stringify({
+    type: "session.tool.called",
+    data: { sessionID: "s", assistantMessageID: "m", id: "c", args: { command: "PRIVATE" } },
+  }));
+  assert.deepEqual(called?.properties, { sessionID: "s", toolUseID: "native:tool:c" });
+  const failed = parseUpstreamEvent(JSON.stringify({
+    type: "session.tool.failed",
+    data: { sessionID: "s", id: "c", error: "PRIVATE ERROR" },
+  }));
+  assert.deepEqual(failed?.properties, { sessionID: "s", toolUseID: "native:tool:c", status: "failed" });
+  const successful = parseUpstreamEvent(JSON.stringify({
+    type: "session.tool.success",
+    data: { sessionID: "s", id: "c", result: "PRIVATE RESULT" },
+  }));
+  assert.deepEqual(successful?.properties, { sessionID: "s", toolUseID: "native:tool:c", status: "success" });
+  const shell = parseUpstreamEvent(JSON.stringify({
+    type: "session.shell.ended",
+    data: { sessionID: "s", shell: { id: "sh", exit: 3, signal: "", command: "PRIVATE COMMAND", output: "PRIVATE OUTPUT" } },
+  }));
+  assert.deepEqual(shell?.properties, { sessionID: "s", toolUseID: "native:shell:sh", status: "failed" });
+  const unknownShellExit = parseUpstreamEvent(JSON.stringify({
+    type: "session.shell.ended", data: { sessionID: "s", shell: { id: "sh2" } },
+  }));
+  assert.deepEqual(unknownShellExit?.properties, { sessionID: "s", toolUseID: "native:shell:sh2", status: "finished" });
+  assert.doesNotMatch(
+    JSON.stringify([started, called, failed, successful, shell, unknownShellExit]),
+    /PRIVATE|"(?:command|output|error|result|input|patch)"\s*:/,
+  );
+
+  for (const event of [
+    { type: "session.tool.input.started", data: { sessionID: "s", id: "c", name: "bad name" } },
+    { type: "session.tool.input.started", data: { sessionID: "s", id: "x".repeat(257), name: "shell" } },
+    { type: "session.tool.called", data: { sessionID: "s", name: "shell" } },
+    { type: "native.tool.started", properties: { sessionID: "s", toolUseID: "tool:c", name: "shell" } },
+    { type: "native.tool.ended", properties: { sessionID: "s", toolUseID: "tool:c", status: "success" } },
+  ]) assert.equal(parseUpstreamEvent(JSON.stringify(event)), null);
+});
+
 test("connectUpstream reconnects with backoff and dispatches events", async () => {
   const received: UpstreamEvent[] = [];
   let connections = 0;

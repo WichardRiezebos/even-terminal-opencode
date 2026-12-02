@@ -9,6 +9,10 @@ contract with an "opencode" provider backed by OpenChamber's local HTTP API.
 It presents as `claude` on the wire because the Even app filters its session
 list to known providers (same trick as `even-terminal-pi`).
 
+Native OpenCode tool events display compact action cards with the tool name and
+outcome. Their commands, inputs, patches, file contents, and outputs are not
+forwarded. Read-only tools remain hidden in the default quiet mode.
+
 ```
 Even app ◄─SSE/REST (LAN :3456)─► even-terminal-opencode ─► OpenChamber :57123
                                                                      │
