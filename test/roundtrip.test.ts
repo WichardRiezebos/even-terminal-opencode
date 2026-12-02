@@ -10,13 +10,13 @@ import { createOpencodeProvider } from "../src/provider.ts";
 interface Stub {
   url: string;
   requests: Array<{ path: string; body: unknown }>;
-  setSessions(list: unknown[]): void;
+  setSessions(list: unknown): void;
   setPermissions(list: unknown[]): void;
   setQuestions(list: unknown[]): void;
-  setProjects(list: unknown[]): void;
-  setProject2Sessions(list: unknown[]): void;
+  setProjects(list: unknown): void;
+  setProject2Sessions(list: unknown): void;
   createdSessions: Array<{ id: string }>;
-  setMessages(list: unknown[]): void;
+  setMessages(list: unknown): void;
   pushEvent(payload: unknown): void;
   close(): Promise<void>;
   closeAllConnections(): void;
@@ -55,6 +55,7 @@ function startStub(): Promise<Stub> {
     if (url.pathname === "/api/project") return send(res, projectRows);
 
     if (url.pathname === "/api/session/ses1/message") return send(res, messages);
+    if (url.pathname === "/api/session/current/message") return send(res, messages);
     if (url.pathname === "/api/global/event") {
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       res.write(":ok\n\n");
@@ -81,13 +82,13 @@ function startStub(): Promise<Stub> {
       resolve({
         url: `http://127.0.0.1:${addr.port}`,
         requests,
-        setSessions: (l) => (sessions = l),
+        setSessions: (l) => (sessions = l as unknown[]),
         setPermissions: (l) => (permissions = l),
         setQuestions: (l) => (questions = l),
-        setProjects: (l) => (projectRows = l),
-        setProject2Sessions: (l) => (project2Sessions = l),
+        setProjects: (l) => (projectRows = l as unknown[]),
+        setProject2Sessions: (l) => (project2Sessions = l as unknown[]),
         createdSessions,
-        setMessages: (l) => (messages = l),
+        setMessages: (l) => (messages = l as unknown[]),
         pushEvent: (payload) => {
           for (const client of sseClients) client.write(`data: ${JSON.stringify({ payload })}\n\n`);
         },
@@ -201,6 +202,90 @@ const SESSION_ROW = {
 };
 
 // ── tests ───────────────────────────────────────────────
+
+test("current OpenChamber session listing", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions({
+      data: [
+        {
+          id: "current",
+          title: "Current session",
+          location: { directory: "/tmp/current-project" },
+          model: { id: "model-x", providerID: "provider-x" },
+          time: { updated: 1_700_000_000_000 },
+        },
+        { id: "archived", title: "Archived", time: { updated: 1_700_000_000_001, archived: 1 } },
+        { id: "child", title: "Child", parentID: "current", time: { updated: 1_700_000_000_002 } },
+      ],
+      cursor: "not-followed",
+    });
+    rig.stub.setProjects({ data: [{ id: "project-current", canonical: "/tmp/current-project" }], cursor: null });
+    const normalized = await new OpenChamberClient(rig.stub.url).listSessions();
+    assert.equal(normalized[0]!.directory, "/tmp/current-project");
+    assert.equal(normalized[0]!.model?.id, "model-x");
+    const response = await fetch(`${rig.bridgeUrl}/api/sessions?token=testtoken&provider=claude&limit=10`);
+    const body = (await response.json()) as { sessions: Array<{ id: string; title: string; cwd: string }> };
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.sessions.map((session) => session.id), ["current"]);
+    assert.equal(body.sessions[0]!.title, "current… · Current session");
+    assert.equal(body.sessions[0]!.cwd, "/tmp/current-project");
+  } finally {
+    await rig.close();
+  }
+});
+
+test("current OpenChamber history", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions({
+      data: [{ id: "current", title: "History session", location: { directory: "/tmp/current-project" } }],
+      cursor: "not-followed",
+    });
+    rig.stub.setMessages({
+      data: [
+        {
+          id: "assistant-1",
+          type: "assistant",
+          content: [
+            { type: "reasoning", text: "private reasoning must not escape" },
+            { type: "text", text: "synthetic current part", synthetic: true },
+            { type: "text", text: "ignored current part", ignored: true },
+            { type: "text", text: "The answer" },
+            { type: "tool", name: "bash", input: { command: "secret command" }, output: "secret result" },
+          ],
+        },
+        { id: "user-1", type: "user", text: "Question" },
+        { id: "synthetic-1", type: "assistant", synthetic: true, content: [{ type: "text", text: "synthetic leak" }] },
+        { id: "idle-1", type: "idle", content: [{ type: "text", text: "lifecycle leak" }] },
+        { id: "compact-1", type: "compaction", content: [{ type: "text", text: "compaction leak" }] },
+        {
+          info: { id: "legacy", role: "assistant" },
+          parts: [
+            { type: "text", text: "Legacy public text" },
+            { type: "text", text: "synthetic legacy leak", synthetic: true },
+            { type: "reasoning", text: "legacy reasoning leak" },
+            { type: "text", text: "ignored legacy leak", ignored: true },
+          ],
+        },
+      ],
+      cursor: null,
+    });
+    await rig.provider.syncNow();
+    const response = await fetch(`${rig.bridgeUrl}/api/sessions/current/history?token=testtoken&limit=20`);
+    const body = (await response.json()) as { history: Array<{ role: string; text: string }> };
+    assert.equal(response.status, 200);
+    assert.deepEqual(body.history, [
+      { role: "assistant", text: "Legacy public text" },
+      { role: "user", text: "you: Question" },
+      { role: "assistant", text: "The answer" },
+      { role: "tool", text: "> bash" },
+    ], JSON.stringify(body));
+    assert.doesNotMatch(JSON.stringify(body.history), /reasoning|secret|synthetic|legacy leak|lifecycle|compaction/i);
+  } finally {
+    await rig.close();
+  }
+});
 
 test("auth rejects requests without a token", async () => {
   const rig = await startRig();

@@ -66,6 +66,76 @@ export interface OcSessionActivity {
 
 const DEFAULT_TIMEOUT_MS = 8000;
 
+function collection<T>(value: unknown, label: string, normalize: (item: unknown) => T | null): T[] {
+  const rows = Array.isArray(value)
+    ? value
+    : typeof value === "object" && value !== null && Array.isArray((value as { data?: unknown }).data)
+      ? (value as { data: unknown[] }).data
+      : null;
+  if (!rows) throw new Error(`OpenChamber ${label}: invalid collection response`);
+  return rows.map(normalize).filter((row): row is T => row !== null);
+}
+
+function normalizeSession(value: unknown): OcSession {
+  if (typeof value !== "object" || value === null || typeof (value as { id?: unknown }).id !== "string") {
+    throw new Error("OpenChamber session: invalid row");
+  }
+  const row = value as OcSession & { location?: { directory?: unknown } };
+  if (row.directory === undefined && typeof row.location?.directory === "string") {
+    return { ...row, directory: row.location.directory };
+  }
+  return row;
+}
+
+function normalizeProject(value: unknown): { id: string; worktree?: string; sandboxes?: string[] } {
+  if (typeof value !== "object" || value === null || typeof (value as { id?: unknown }).id !== "string") {
+    throw new Error("OpenChamber project: invalid row");
+  }
+  const row = value as { id: string; worktree?: string; sandboxes?: string[]; canonical?: unknown };
+  return {
+    ...row,
+    ...(row.worktree === undefined && typeof row.canonical === "string" ? { worktree: row.canonical } : {}),
+  };
+}
+
+function normalizeMessage(value: unknown): OcMessage | null {
+  if (typeof value !== "object" || value === null) throw new Error("OpenChamber message: invalid row");
+  const row = value as { info?: OcMessage["info"]; parts?: OcMessage["parts"]; id?: unknown; type?: unknown; text?: unknown; content?: unknown; time?: { created?: number }; synthetic?: unknown };
+  if (row.info && Array.isArray(row.parts)) {
+    if (!["user", "assistant"].includes(row.info.role)) return null;
+    return {
+      info: row.info,
+      parts: row.parts.filter((part) =>
+        !part.synthetic && !part.ignored && (part.type === "text" || part.type === "tool"),
+      ),
+    };
+  }
+  if (typeof row.id !== "string" || typeof row.type !== "string") {
+    throw new Error("OpenChamber message: invalid row");
+  }
+  if (row.synthetic === true || !["user", "assistant"].includes(row.type)) {
+    return null;
+  }
+  const parts: OcMessage["parts"] = [];
+  if (row.type === "user" && typeof row.text === "string") {
+    parts.push({ type: "text", text: row.text });
+  } else if (row.type === "assistant") {
+    if (!Array.isArray(row.content)) return null;
+    for (const item of row.content) {
+      if (typeof item !== "object" || item === null) continue;
+      const part = item as { type?: unknown; text?: unknown; name?: unknown; synthetic?: unknown; ignored?: unknown };
+      if (part.synthetic === true || part.ignored === true) continue;
+      if (part.type === "text" && typeof part.text === "string") {
+        parts.push({ type: "text", text: part.text });
+      } else if (part.type === "tool" && typeof part.name === "string") {
+        // Only the public tool name is safe history metadata; omit inputs, results and internals.
+        parts.push({ type: "tool", tool: part.name });
+      }
+    }
+  }
+  return { info: { id: row.id, role: row.type, time: row.time }, parts };
+}
+
 export class OpenChamberClient {
   private readonly base: string;
   private readonly fetchImpl: typeof fetch;
@@ -184,9 +254,9 @@ export class OpenChamberClient {
     }
   }
 
-  listSessions(directory?: string): Promise<OcSession[]> {
+  async listSessions(directory?: string): Promise<OcSession[]> {
     const qs = directory ? `?directory=${encodeURIComponent(directory)}` : "";
-    return this.request<OcSession[]>(`/api/session${qs}`);
+    return collection(await this.request<unknown>(`/api/session${qs}`), "sessions", normalizeSession);
   }
 
   /** Create a new session (defaults to OpenChamber's default directory). */
@@ -200,19 +270,23 @@ export class OpenChamberClient {
     });
   }
 
-  listProjects(): Promise<Array<{ id: string; worktree?: string; sandboxes?: string[] }>> {
-    return this.request<Array<{ id: string; worktree?: string; sandboxes?: string[] }>>("/api/project");
+  async listProjects(): Promise<Array<{ id: string; worktree?: string; sandboxes?: string[] }>> {
+    return collection(await this.request<unknown>("/api/project"), "projects", normalizeProject);
   }
 
   sessionActivity(): Promise<OcSessionActivity> {
     return this.request<OcSessionActivity>("/api/session-activity");
   }
 
-  messages(sessionId: string, directory?: string): Promise<OcMessage[]> {
+  async messages(sessionId: string, directory?: string): Promise<OcMessage[]> {
     const qs = directory ? `?directory=${encodeURIComponent(directory)}` : "";
-    return this.request<OcMessage[]>(
+    const response = await this.request<unknown>(
       `/api/session/${encodeURIComponent(sessionId)}/message${qs}`,
     );
+    // The legacy API already returns the internal shape in chronological order.
+    if (Array.isArray(response)) return response as OcMessage[];
+    // Current OpenChamber envelopes are newest-first.
+    return collection(response, "messages", normalizeMessage).reverse();
   }
 
   /** Fire-and-forget prompt (204). Streaming arrives via the event stream. */
