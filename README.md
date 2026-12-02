@@ -22,7 +22,8 @@ Even app ─BLE─► G2 glasses (576×288) + R1 ring
   local API on `http://127.0.0.1:57123`)
 - Node.js ≥ 23.6 (type-stripping; no build step)
 - Even G2 + R1 ring paired through the Even app (iOS/Android)
-- Phone and Mac on the same Wi-Fi (LAN). Tailscale/tunnels can be added later.
+- Phone and Mac on trusted Wi-Fi for direct LAN access, or Tailscale for remote
+  access. LAN uses plain HTTP; use only a trusted local network.
 
 ## Run
 
@@ -40,6 +41,35 @@ http://10.10.0.59:3456?token=<token>&defaultProvider=claude
 
 Open the Even app → Terminal Mode → scan the QR. Your OpenChamber sessions
 appear grouped by recency; open one and it streams live.
+
+### Persistent token and explicit pairing
+
+For a managed process, create a 64-character lowercase-hex token in a file
+owned by the current user with mode `0600`, outside tracked project paths. Set
+`BRIDGE_TOKEN_FILE=/private/path/to/token` and `BRIDGE_NO_PAIRING=1`; the
+bridge validates and reads the file once at startup, refuses competing
+`BRIDGE_TOKEN`, and does not print the token or pairing URL. Do not put the
+token in command arguments, service configuration, or logs.
+
+Bind only to designated IPv4 addresses with `BRIDGE_BIND_HOSTS`, a comma-
+separated list such as `192.168.86.51,100.64.0.10`. Each address gets an HTTP
+listener sharing the same provider and upstream event stream; addresses are
+never inferred as wildcard fallback in this configured mode. An address that
+is not currently assigned is retried briefly while other available configured
+addresses may still serve.
+
+Pair in an attended foreground terminal only when physically safe to display
+the credential:
+
+```bash
+BRIDGE_TOKEN_FILE=/private/path/to/token node src/cli.ts --pair 100.64.0.10 --port 3456
+```
+
+`--pair <IPv4>` prints the requested URL and QR and exits without starting the
+bridge listener or connecting to OpenChamber. Treat the display as secret;
+avoid screen sharing, recording, and untrusted observers. Direct LAN access is
+plain HTTP, so its token and session traffic are not encrypted on that link;
+use Tailscale when accessing remotely.
 
 ## What works
 
@@ -133,7 +163,8 @@ npm run typecheck
   always work as plain prompts.
 - Presenting as provider `claude` is cosmetic; the model shown in the app
   comes from the most recent session's model.
-- LAN-only for now; add Tailscale by pointing the Even app at the tailnet IP.
+- Direct LAN HTTP is unencrypted; reserve it for trusted Wi-Fi. Tailscale is
+  the recommended remote path.
 
 ## License
 
