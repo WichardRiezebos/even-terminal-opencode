@@ -43,6 +43,8 @@ export interface OpencodeProviderOptions {
   hub: MessageHub;
   /** Upstream OpenChamber global event URL (GET /api/global/event). */
   eventUrl: string;
+  /** Optional independent loopback event source (GET /api/event). */
+  secondaryEvent?: { url: string; authorization: string };
   hostLabel?: string;
   mergeTtlMs?: number;
   /** prefix session titles with their project label (default true) */
@@ -129,7 +131,10 @@ export function createOpencodeProvider(
   const usageCache = new Map<string, { input: number; output: number; cost: number }>();
 
   const translator = new OpencodeEventTranslator("", opts.verboseTools ?? false);
-  let upstream: { abort: () => void } | null = null;
+  const upstreams: Array<{ abort: () => void }> = [];
+  const seenEventIds = new Set<string>();
+  const eventIdFifo: string[] = [];
+  const deduplicateEventIds = Boolean(opts.secondaryEvent);
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let statsTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -209,6 +214,12 @@ export function createOpencodeProvider(
   }
 
   function handleUpstreamEvent(event: UpstreamEvent): void {
+    if (deduplicateEventIds && event.id?.trim()) {
+      if (seenEventIds.has(event.id)) return;
+      seenEventIds.add(event.id);
+      eventIdFifo.push(event.id);
+      if (eventIdFifo.length > 4096) seenEventIds.delete(eventIdFifo.shift()!);
+    }
     if (event.type === "message.updated") trackUsage(event);
     for (const translated of translator.translate(event)) {
       const { sessionId, msg } = translated;
@@ -657,15 +668,22 @@ export function createOpencodeProvider(
     },
 
     start() {
+      if (upstreams.length) return;
       void loadRegistry().then(() => syncSnapshot());
-      upstream = connectUpstream({
+      upstreams.push(connectUpstream({
         url: eventUrl,
         onEvent: handleUpstreamEvent,
         onConnected: () => {
           // fresh state after (re)connect: sessions, activity, pending asks
           void syncSnapshot();
         },
-      });
+      }));
+      if (opts.secondaryEvent) {
+        upstreams.push(connectUpstream({
+          ...opts.secondaryEvent,
+          onEvent: handleUpstreamEvent,
+        }));
+      }
       syncTimer = setInterval(() => {
         void syncSnapshot();
       }, SYNC_INTERVAL_MS);
@@ -673,8 +691,9 @@ export function createOpencodeProvider(
     },
 
     stop() {
-      upstream?.abort();
-      upstream = null;
+      for (const upstream of upstreams.splice(0)) upstream.abort();
+      seenEventIds.clear();
+      eventIdFifo.length = 0;
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
       if (statsTimer) clearInterval(statsTimer);

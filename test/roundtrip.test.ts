@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { tmpdir } from "node:os";
 import { MessageHub } from "../src/hub.ts";
 import { OpenChamberClient } from "../src/openchamber.ts";
 import { createOpencodeProvider } from "../src/provider.ts";
@@ -18,11 +19,12 @@ interface Stub {
   createdSessions: Array<{ id: string }>;
   setMessages(list: unknown): void;
   pushEvent(payload: unknown): void;
+  waitEventReady(): Promise<void>;
   close(): Promise<void>;
   closeAllConnections(): void;
 }
 
-function startStub(): Promise<Stub> {
+function startStub(eventStatus = 200): Promise<Stub> {
   const requests: Array<{ path: string; body: unknown }> = [];
   let sessions: unknown[] = [];
   let permissions: unknown[] = [];
@@ -32,6 +34,8 @@ function startStub(): Promise<Stub> {
   let messages: unknown[] = [];
   const createdSessions: Array<{ id: string }> = [];
   const sseClients = new Set<ServerResponse>();
+  let resolveEventReady!: () => void;
+  const eventReady = new Promise<void>((resolve) => (resolveEventReady = resolve));
 
   const server: Server = createServer((req, res) => {
     void handle(req, res);
@@ -54,12 +58,19 @@ function startStub(): Promise<Stub> {
     if (url.pathname === "/api/question") return send(res, questions);
     if (url.pathname === "/api/project") return send(res, projectRows);
 
-    if (url.pathname === "/api/session/ses1/message") return send(res, messages);
-    if (url.pathname === "/api/session/current/message") return send(res, messages);
-    if (url.pathname === "/api/global/event") {
+    if (["ses1", "ses2", "current"].some((id) => url.pathname === `/api/session/${id}/message`)) {
+      return send(res, messages);
+    }
+    if (url.pathname === "/api/global/event" || url.pathname === "/api/event") {
+      if (eventStatus !== 200) {
+        res.writeHead(eventStatus).end();
+        resolveEventReady();
+        return;
+      }
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       res.write(":ok\n\n");
       sseClients.add(res);
+      resolveEventReady();
       req.on("close", () => sseClients.delete(res));
       return;
     }
@@ -92,6 +103,7 @@ function startStub(): Promise<Stub> {
         pushEvent: (payload) => {
           for (const client of sseClients) client.write(`data: ${JSON.stringify({ payload })}\n\n`);
         },
+        waitEventReady: () => eventReady,
         close: () => new Promise((r) => server.close(() => r())),
         closeAllConnections: () => server.closeAllConnections(),
       });
@@ -101,23 +113,28 @@ function startStub(): Promise<Stub> {
 
 // ── rig ─────────────────────────────────────────────────
 
-async function startRig(): Promise<{
+async function startRig(withSecondary: boolean | "denied" = false): Promise<{
   bridgeUrl: string;
   stub: Stub;
+  secondaryStub?: Stub;
   provider: Awaited<ReturnType<typeof import("../src/provider.ts")["createOpencodeProvider"]>> & {
     syncNow: () => Promise<void>;
   };
   close: () => Promise<void>;
 }> {
   const stub = await startStub();
+  const secondaryStub = withSecondary ? await startStub(withSecondary === "denied" ? 401 : 200) : undefined;
   const hub = new MessageHub();
   const oc = new OpenChamberClient(stub.url);
   const provider = createOpencodeProvider({
     oc,
     hub,
     eventUrl: `${stub.url}/api/global/event`,
+    secondaryEvent: secondaryStub
+      ? { url: `${secondaryStub.url}/api/event`, authorization: "Basic dGVzdDpmaXh0dXJl" }
+      : undefined,
     mergeTtlMs: 50,
-    registryPath: `/tmp/eto-test-registry-${process.pid}-${Math.random().toString(36).slice(2)}.json`,
+    registryPath: `${tmpdir()}/eto-test-registry-${process.pid}-${Math.random().toString(36).slice(2)}.json`,
   });
   const { createBridgeServer } = await import("../src/server.ts");
   const bridge = createBridgeServer({ provider, hub, token: "testtoken" });
@@ -128,13 +145,17 @@ async function startRig(): Promise<{
   return {
     bridgeUrl: `http://127.0.0.1:${addr.port}`,
     stub,
+    secondaryStub,
     provider: provider as typeof provider & { syncNow: () => Promise<void> },
     close: async () => {
       provider.stop();
       bridge.close();
       bridge.closeAllConnections();
-      await stub.close();
+      const primaryClose = stub.close();
       stub.closeAllConnections();
+      const secondaryClose = secondaryStub?.close();
+      secondaryStub?.closeAllConnections();
+      await Promise.all([primaryClose, secondaryClose]);
       await new Promise((r) => setTimeout(r, 20));
     },
   };
@@ -516,6 +537,123 @@ test("text streaming rides message.part.delta events", async () => {
     const seen = await phase;
     const deltas = seen.filter((m) => m.type === "text_delta") as Array<{ text: string }>;
     assert.deepEqual(deltas.map((d) => d.text), ["hello", " world"]);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("two upstream feeds stream without duplicates", async () => {
+  const rig = await startRig(true);
+  try {
+    rig.stub.setSessions([SESSION_ROW, { ...SESSION_ROW, id: "ses2", title: "Secondary turn" }]);
+    await rig.provider.syncNow();
+    let readyPrimary!: () => void;
+    let readySecondary!: () => void;
+    const primaryReady = new Promise<void>((resolve) => (readyPrimary = resolve));
+    const secondaryReady = new Promise<void>((resolve) => (readySecondary = resolve));
+    const primaryDeltas: string[] = [];
+    const secondaryDeltas: string[] = [];
+    const primaryAcks = new Map<number, () => void>();
+    const secondaryAcks = new Map<number, () => void>();
+    let resolvePrimaryResult!: () => void;
+    let resolveSecondaryResult!: () => void;
+    const primaryResult = new Promise<void>((resolve) => (resolvePrimaryResult = resolve));
+    const secondaryResult = new Promise<void>((resolve) => (resolveSecondaryResult = resolve));
+    const primary = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (m) => m.type === "result",
+      timeoutMs: 3000,
+      onReady: readyPrimary,
+      onMessage: (message) => {
+        if (message.type === "text_delta") {
+          primaryDeltas.push((message as { text: string }).text);
+          primaryAcks.get(primaryDeltas.length)?.();
+        }
+        if (message.type === "result") resolvePrimaryResult();
+      },
+    });
+    const secondary = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses2&needReplay=true&token=testtoken`, {
+      until: (m) => m.type === "result",
+      timeoutMs: 3000,
+      onReady: readySecondary,
+      onMessage: (message) => {
+        if (message.type === "text_delta") {
+          secondaryDeltas.push((message as { text: string }).text);
+          secondaryAcks.get(secondaryDeltas.length)?.();
+        }
+        if (message.type === "result") resolveSecondaryResult();
+      },
+    });
+    const closed = (stream: Promise<unknown>) => stream.then(() => {
+      throw new Error("SSE subscription closed before expected event");
+    });
+    await Promise.race([Promise.all([
+      primaryReady,
+      secondaryReady,
+      rig.stub.waitEventReady(),
+      rig.secondaryStub!.waitEventReady(),
+    ]), closed(primary), closed(secondary)]);
+    const v2Delta = (sessionID: string, delta: string) => ({
+      type: "session.text.delta",
+      data: { sessionID, assistantMessageID: `assistant-${sessionID}`, ordinal: 0, delta },
+    });
+    const waitForCount = (waiters: Map<number, () => void>, count: number) => new Promise<void>((resolve) => {
+      waiters.set(count, resolve);
+    });
+    const primaryFirst = waitForCount(primaryAcks, 1);
+    const primarySecond = waitForCount(primaryAcks, 2);
+    const primaryThird = waitForCount(primaryAcks, 3);
+    const secondaryFirst = waitForCount(secondaryAcks, 1);
+    rig.stub.pushEvent({ id: "same-id", ...v2Delta("ses1", "once") });
+    await Promise.race([primaryFirst, closed(primary)]);
+    assert.equal(primaryDeltas.length, 1);
+    rig.secondaryStub!.pushEvent({ id: "same-id", ...v2Delta("ses1", "once") });
+    // Observe a later event on the same feed before closing the primary
+    // subscriber; this ensures the replay had a chance to reach it.
+    rig.secondaryStub!.pushEvent({ id: "secondary-turn-delta", ...v2Delta("ses2", "secondary") });
+    await Promise.race([secondaryFirst, closed(secondary)]);
+    rig.stub.pushEvent(v2Delta("ses1", "+idless"));
+    await Promise.race([primarySecond, closed(primary)]);
+    rig.stub.pushEvent(v2Delta("ses1", "+idless"));
+    await Promise.race([primaryThird, closed(primary)]);
+    rig.stub.pushEvent({ type: "session.execution.succeeded", data: { sessionID: "ses1" } });
+    await Promise.race([primaryResult, closed(primary)]);
+    rig.secondaryStub!.pushEvent({
+      id: "secondary-turn-end",
+      type: "session.execution.succeeded",
+      data: { sessionID: "ses2" },
+    });
+    await Promise.race([secondaryResult, closed(secondary)]);
+    const [primarySeen, secondarySeen] = await Promise.all([primary, secondary]);
+    assert.deepEqual(primaryDeltas, ["once", "+idless", "+idless"]);
+    assert.deepEqual(secondaryDeltas, ["secondary"]);
+    assert.equal(primarySeen.filter((message) => message.type === "result").length, 1);
+    assert.equal(secondarySeen.filter((message) => message.type === "result").length, 1);
+    assert.ok(primarySeen.findIndex((message) => message.type === "text_delta") < primarySeen.findIndex((message) => message.type === "result"));
+    assert.ok(secondarySeen.findIndex((message) => message.type === "text_delta") < secondarySeen.findIndex((message) => message.type === "result"));
+  } finally {
+    await rig.close();
+  }
+});
+
+test("primary keeps streaming when secondary API denies auth", async () => {
+  const rig = await startRig("denied");
+  try {
+    let ready!: () => void;
+    const open = new Promise<void>((resolve) => (ready = resolve));
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&token=testtoken`, {
+      onReady: ready,
+      until: (m) => m.type === "text_delta",
+      timeoutMs: 2500,
+    });
+    await Promise.race([
+      Promise.all([open, rig.stub.waitEventReady(), rig.secondaryStub!.waitEventReady()]),
+      phase.then(() => { throw Error("subscription closed before readiness"); }),
+    ]);
+    rig.stub.pushEvent({
+      type: "message.part.delta",
+      properties: { sessionID: "ses1", messageID: "m", partID: "p", delta: "still streaming" },
+    });
+    assert.deepEqual((await phase).filter((m) => m.type === "text_delta").map((m) => m.text), ["still streaming"]);
   } finally {
     await rig.close();
   }

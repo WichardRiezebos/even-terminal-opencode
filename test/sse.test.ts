@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { backoffDelay, connectUpstream, createSseParser, parseUpstreamEvent } from "../src/sse.ts";
+import { backoffDelay, connectUpstream, createSseParser, isLocalEventUrl, parseUpstreamEvent } from "../src/sse.ts";
 import type { UpstreamEvent } from "../src/sse.ts";
 
 test("backoffDelay grows exponentially, caps at 30s, jitters +-20%", () => {
@@ -139,4 +139,17 @@ test("connectUpstream reconnects with backoff and dispatches events", async () =
   );
   assert.equal(connections, 2);
   assert.ok(backoffDelay(0, () => 0.5) >= 400 && backoffDelay(0, () => 0.5) <= 600);
+});
+
+test("authenticated stream rejects noncanonical URLs before fetching", () => {
+  assert.equal(isLocalEventUrl("http://127.0.0.1:17319/api/event"), true);
+  for (const url of [
+    "http://localhost:17319/api/event", "http://127.000.0.1:17319/api/event",
+    "http://127.0.0.1:0/api/event", "http://127.0.0.1:65536/api/event",
+    "http://127.0.0.1:17319/api/event?", "http://127.0.0.1:17319/api/event#",
+    "http://someone@127.0.0.1:17319/api/event", "http://127.0.0.1:17319/other",
+  ]) {
+    assert.equal(isLocalEventUrl(url), false);
+    assert.throws(() => connectUpstream({ url, authorization: "Basic fixture", onEvent: () => {} }));
+  }
 });

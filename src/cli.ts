@@ -6,10 +6,12 @@ import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { isIPv4 } from "node:net";
+import { isAbsolute } from "node:path";
 import { MessageHub } from "./hub.ts";
 import { OpenChamberClient } from "./openchamber.ts";
 import { createOpencodeProvider, PROVIDER_NAME } from "./provider.ts";
 import { ADDRESS_RETRY_INTERVAL_MS, createBridgeServer, listenWithAddressRetry } from "./server.ts";
+import { isLocalEventUrl } from "./sse.ts";
 import type { Server } from "node:http";
 
 interface CliOpts {
@@ -110,7 +112,34 @@ Usage: even-terminal-opencode [options]
   -h, --help          show this help
 
 Env: PORT, BRIDGE_TOKEN, BRIDGE_TOKEN_FILE, BRIDGE_NO_PAIRING=1, BRIDGE_BIND_HOSTS,
-     EVEN_TERMINAL_NAME, OC_BASE, NO_PREFIX=1`);
+     BRIDGE_SECONDARY_EVENT_CONFIG, EVEN_TERMINAL_NAME, OC_BASE, NO_PREFIX=1`);
+}
+
+async function loadSecondaryEvent(
+  file: string | undefined,
+): Promise<{ url: string; authorization: string } | undefined> {
+  if (file === undefined) return;
+  try {
+    if (!isAbsolute(file)) throw new Error();
+    const handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    let input: unknown;
+    try {
+      const stat = await handle.stat();
+      if (!stat.isFile() || stat.uid !== process.getuid?.() || (stat.mode & 0o7777) !== 0o600 ||
+          stat.size === 0 || stat.size > 8192) throw new Error();
+      input = JSON.parse(await handle.readFile("utf8"));
+    } finally {
+      await handle.close();
+    }
+    if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error();
+    const { url, username, password } = input as Record<string, unknown>;
+    if (Object.keys(input).length !== 3 || typeof url !== "string" || !isLocalEventUrl(url) ||
+        typeof username !== "string" || !username.trim() || /[:\x00-\x1f\x7f]/.test(username) ||
+        typeof password !== "string" || !password || /[\x00-\x1f\x7f]/.test(password)) throw new Error();
+    return { url, authorization: `Basic ${Buffer.from(`${username}:${password}`).toString("base64")}` };
+  } catch {
+    throw new Error("BRIDGE_SECONDARY_EVENT_CONFIG must be an owner-only JSON file for a local OpenCode event endpoint");
+  }
 }
 
 function lanAddress(): string | undefined {
@@ -177,12 +206,14 @@ async function main(): Promise<void> {
     console.log(pairUrl);
     return;
   }
+  const secondaryEvent = await loadSecondaryEvent(process.env.BRIDGE_SECONDARY_EVENT_CONFIG);
   const hub = new MessageHub();
   const oc = new OpenChamberClient(opts.ocBase);
   const provider = createOpencodeProvider({
     oc,
     hub,
     eventUrl: `${opts.ocBase}/api/global/event`,
+    secondaryEvent,
     hostLabel: opts.name,
     prefixTitles: opts.prefixTitles,
     newSessionDir: opts.newSessionDir || undefined,

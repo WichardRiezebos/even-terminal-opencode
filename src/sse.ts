@@ -1,6 +1,8 @@
 // Upstream SSE connection to OpenChamber with reconnect + backoff,
 // plus a pure SSE parser for tests.
 
+import { setTimeout as delay } from "node:timers/promises";
+
 export interface UpstreamEvent {
   id?: string;
   type: string;
@@ -50,6 +52,7 @@ interface SseController {
 
 interface SseDeps {
   url: string;
+  authorization?: string;
   fetchImpl?: typeof fetch;
   onEvent: UpstreamHandler;
   onConnected?: () => void;
@@ -60,13 +63,21 @@ interface SseDeps {
   sleep?: (ms: number) => Promise<void>;
 }
 
+/** The authenticated feed must be an exact, local OpenCode event endpoint. */
+export function isLocalEventUrl(url: string): boolean {
+  const match = /^http:\/\/127\.0\.0\.1:([1-9]\d{0,4})\/api\/event$/.exec(url);
+  return match !== null && match[0] === url && Number(match[1]) <= 65_535;
+}
+
 /**
  * Opens the upstream event stream and keeps it alive with reconnects.
  * Events are dispatched synchronously; parsing failures are skipped.
  */
 export function connectUpstream(deps: SseDeps): SseController {
+  if (deps.authorization !== undefined && !isLocalEventUrl(deps.url)) {
+    throw new Error("Authenticated event URL must be a local OpenCode event endpoint");
+  }
   const fetchImpl = deps.fetchImpl ?? fetch;
-  const sleep = deps.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   const rand = deps.rand ?? Math.random;
   const ac = new AbortController();
   const signal = deps.signal ? AbortSignal.any([ac.signal, deps.signal]) : ac.signal;
@@ -77,9 +88,17 @@ export function connectUpstream(deps: SseDeps): SseController {
       try {
         const res = await fetchImpl(deps.url, {
           signal,
-          headers: { Accept: "text/event-stream" },
+          headers: {
+            Accept: "text/event-stream",
+            ...(deps.authorization !== undefined ? { Authorization: deps.authorization } : {}),
+          },
+          ...(deps.authorization !== undefined ? { redirect: "error" } : {}),
         });
-        if (!res.ok || !res.body) throw new Error(`upstream HTTP ${res.status}`);
+        if (!res.ok || !res.body || (deps.authorization !== undefined &&
+            !res.headers.get("content-type")?.toLowerCase().startsWith("text/event-stream"))) {
+          await res.body?.cancel();
+          throw new Error(`upstream HTTP ${res.status}`);
+        }
         attempt = 0;
         deps.onConnected?.();
         const parser = createSseParser((data) => {
@@ -98,7 +117,9 @@ export function connectUpstream(deps: SseDeps): SseController {
         deps.onDisconnected?.();
       }
       if (signal.aborted) return;
-      await sleep(backoffDelay(attempt++, rand));
+      const ms = backoffDelay(attempt++, rand);
+      if (deps.sleep) await deps.sleep(ms);
+      else await delay(ms, undefined, { signal }).catch(() => undefined);
     }
   })();
 

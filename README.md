@@ -71,13 +71,29 @@ avoid screen sharing, recording, and untrusted observers. Direct LAN access is
 plain HTTP, so its token and session traffic are not encrypted on that link;
 use Tailscale when accessing remotely.
 
+### Optional second local OpenCode event feed
+
+When two local OpenCode runtimes share session history but publish live events
+separately, set `BRIDGE_SECONDARY_EVENT_CONFIG` to the absolute path of a local
+JSON file outside the repository. The file must be a regular file owned by
+the account running the bridge, mode `0600`, with `url`, `username`, and
+`password` fields. The URL must have the form
+`http://127.0.0.1:<port>/api/event`; redirects are refused. Do not use the
+Even Terminal token as the OpenCode password or put either secret in startup
+arguments, service configuration, or logs. If the OpenCode endpoint or
+credentials rotate, update the file securely and restart the bridge.
+
+This adds live events from the second runtime; session history and actions
+still use the existing OpenChamber API. The original event feed remains
+available if the secondary one is offline.
+
 ## What works
 
 - **Session list** across all OpenChamber projects (worktrees + sandboxes),
   with live busy/idle status
 - **Live streaming**: assistant text deltas, tool start/end with summaries,
-  and a final `result` when the turn finishes (driven by one upstream SSE
-  connection to OpenChamber's `/api/global/event`). Tool cards are quiet by
+  and a final `result` when the turn finishes (driven by OpenChamber's
+  `/api/global/event`, with an optional second local event feed). Tool cards are quiet by
   default: read-only tools (reads, greps, todos) are hidden and action tools
   get compact single-line summaries (`npm run build`, `app.ts +12`);
   `--verbose` restores full tool chatter
@@ -133,7 +149,7 @@ Message types rendered by the glasses (verified against the vendored
 
 ## Performance
 
-- One upstream SSE connection shared by all clients; fan-out is in-process
+- Upstream SSE connections are shared by all clients; fan-out is in-process
 - Streaming rides opencode's incremental `message.part.delta` events
   (with `message.part.updated` as fallback), translated in real time
 - Leading-edge delta coalescing: first delta of a burst flushes instantly,

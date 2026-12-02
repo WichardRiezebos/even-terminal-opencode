@@ -20,10 +20,14 @@ async function freePort(): Promise<number> {
   return port;
 }
 
-async function startUpstreamStub(): Promise<{ base: string; close: () => Promise<void>; requestCount: () => number }> {
+async function startUpstreamStub(): Promise<{
+  base: string; close: () => Promise<void>; requestCount: () => number; authCount: () => number;
+}> {
   let requests = 0;
+  let authorized = 0;
   const server = createHttpServer((req, res) => {
     requests++;
+    if (req.headers.authorization !== undefined) authorized++;
     if (req.url === "/api/global/event") {
       res.writeHead(200, { "Content-Type": "text/event-stream" });
       res.write(":ready\n\n");
@@ -38,6 +42,7 @@ async function startUpstreamStub(): Promise<{ base: string; close: () => Promise
   return {
     base: `http://127.0.0.1:${port}`,
     requestCount: () => requests,
+    authCount: () => authorized,
     close: async () => {
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -335,7 +340,10 @@ test("managed pairing prints the requested host, token and provider without star
   const port = (occupied.address() as { port: number }).port;
   const child = spawn(process.execPath, ["src/cli.ts", "--pair", "127.0.0.1", "--port", String(port)], {
       cwd: process.cwd(),
-      env: { ...process.env, BRIDGE_TOKEN_FILE: file, OC_BASE: upstream.base },
+      env: {
+        ...process.env, BRIDGE_TOKEN_FILE: file, OC_BASE: upstream.base,
+        BRIDGE_SECONDARY_EVENT_CONFIG: join(dir, "intentionally-missing.json"),
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
   let stdout = "";
@@ -354,4 +362,110 @@ test("managed pairing prints the requested host, token and provider without star
     await upstream.close();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("secondary config fails closed without logging its contents or path", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "even-terminal-secondary-invalid-"));
+  try {
+    const secret = "synthetic-configuration-value";
+    const malformed = join(dir, "malformed.json");
+    const permissive = join(dir, "permissive.json");
+    const link = join(dir, "symlink.json");
+    const wrongAddress = join(dir, "wrong-address.json");
+    await writeFile(malformed, `{"password":"${secret}"`, { mode: 0o600 });
+    const valid = { url: "http://127.0.0.1:23125/api/event", username: "tester", password: secret };
+    await writeFile(permissive, JSON.stringify(valid), { mode: 0o644 });
+    await chmod(permissive, 0o644);
+    await symlink(malformed, link);
+    await writeFile(wrongAddress, JSON.stringify({ ...valid, url: "http://localhost:23125/api/event" }), { mode: 0o600 });
+    for (const file of [join(dir, "missing.json"), malformed, permissive, link, wrongAddress, "relative.json"]) {
+      const child = spawn(process.execPath, ["src/cli.ts", "--port", "0"], {
+        env: { ...process.env, BRIDGE_SECONDARY_EVENT_CONFIG: file },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      let output = "";
+      child.stdout?.on("data", (d) => { output += d.toString(); });
+      child.stderr?.on("data", (d) => { output += d.toString(); });
+      assert.equal(await waitForChildExit(child), 1);
+      assert.match(output, /BRIDGE_SECONDARY_EVENT_CONFIG must be an owner-only JSON file/);
+      assert.equal(output.includes(secret), false);
+      assert.equal(output.includes(file), false);
+      assert.doesNotMatch(output, /Listening|Scan with/);
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("secondary credential stays on the intended request and does not follow a redirect", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "even-terminal-secondary-auth-"));
+  const token = "a".repeat(64);
+  const file = join(dir, "bridge-token");
+  const configPath = join(dir, "event.json");
+  const password = "synthetic-secondary-password";
+  const authorization = `Basic ${Buffer.from(`fixture:${password}`).toString("base64")}`;
+  let correctHeaders = true;
+  let targetRequests = 0;
+  let expectedRequests = 0;
+  let connected!: () => void;
+  const ready = new Promise<void>((resolve) => (connected = resolve));
+  const secondary = createHttpServer((req, res) => {
+    if (req.url !== "/api/event") {
+      targetRequests++;
+      res.writeHead(404).end();
+      return;
+    }
+    correctHeaders &&= req.headers.authorization === authorization;
+    if (++expectedRequests === 1) {
+      res.writeHead(302, { Location: "/unapproved-redirect" }).end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "text/event-stream" });
+    res.write(":ready\n\n");
+    connected();
+  });
+  secondary.listen(0, "127.0.0.1");
+  await once(secondary, "listening");
+  const primary = await startUpstreamStub();
+  let child: ChildProcess | undefined;
+  t.after(async () => {
+    if (child?.exitCode === null) await stopChild(child);
+    await primary.close();
+    const closed = new Promise<void>((resolve) => secondary.close(() => resolve()));
+    secondary.closeAllConnections();
+    await closed;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const port = await freePort();
+  await writeFile(file, token, { mode: 0o600 });
+  await writeFile(configPath, JSON.stringify({
+    url: `http://127.0.0.1:${(secondary.address() as { port: number }).port}/api/event`,
+    username: "fixture", password,
+  }), { mode: 0o600 });
+  child = spawn(process.execPath, ["src/cli.ts", "--port", String(port)], {
+    env: {
+      ...process.env, BRIDGE_TOKEN_FILE: file, BRIDGE_NO_PAIRING: "1", BRIDGE_BIND_HOSTS: "127.0.0.1",
+      OC_BASE: primary.base, BRIDGE_SECONDARY_EVENT_CONFIG: configPath,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let output = "";
+  child.stdout?.on("data", (d) => { output += d.toString(); });
+  child.stderr?.on("data", (d) => { output += d.toString(); });
+  const deadline = AbortSignal.timeout(4500);
+  await Promise.race([ready, new Promise<never>((_, reject) => {
+    deadline.addEventListener("abort", () => reject(Error("secondary stream was not opened")), { once: true });
+  })]);
+  const unauth = await fetch(`http://127.0.0.1:${port}/api/sessions`, {
+    headers: { Authorization: authorization }, signal: AbortSignal.timeout(750),
+  });
+  assert.equal(unauth.status, 401);
+  await unauth.body?.cancel();
+  assert.equal(expectedRequests, 2);
+  assert.equal(targetRequests, 0);
+  assert.equal(correctHeaders, true);
+  assert.ok(primary.requestCount() > 0);
+  assert.equal(primary.authCount(), 0);
+  assert.equal(output.includes(password), false);
+  assert.equal(output.includes(authorization), false);
 });
