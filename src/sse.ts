@@ -7,6 +7,8 @@ export interface UpstreamEvent {
   id?: string;
   type: string;
   properties: Record<string, unknown>;
+  /** Local provenance only; never serialized to Even. */
+  source?: "primary" | "secondary";
 }
 
 export type UpstreamHandler = (event: UpstreamEvent) => void;
@@ -55,6 +57,7 @@ interface SseDeps {
   authorization?: string;
   fetchImpl?: typeof fetch;
   onEvent: UpstreamHandler;
+  source?: "primary" | "secondary";
   onConnected?: () => void;
   onDisconnected?: () => void;
   signal?: AbortSignal;
@@ -103,7 +106,7 @@ export function connectUpstream(deps: SseDeps): SseController {
         deps.onConnected?.();
         const parser = createSseParser((data) => {
           const event = parseUpstreamEvent(data);
-          if (event) deps.onEvent(event);
+          if (event) deps.onEvent({ ...event, source: deps.source ?? "primary" });
         });
         const reader = res.body.getReader();
         const decoder = new TextDecoder();
@@ -138,6 +141,8 @@ export function parseUpstreamEvent(payload: string): UpstreamEvent | null {
   const inner = typeof obj.payload === "object" && obj.payload !== null ? obj.payload : obj;
   const ev = inner as Record<string, unknown>;
   if (typeof ev.type !== "string") return null;
+  // This is an internal normalized shape, never an accepted upstream event.
+  if (ev.type === "session.inbox.user_prompt") return null;
   const data = record(ev.data);
   const properties = record(ev.properties);
   return normalizeOpenChamberEvent({
@@ -157,6 +162,14 @@ function record(value: unknown): Record<string, unknown> {
 function normalizeOpenChamberEvent(event: UpstreamEvent): UpstreamEvent | null {
   const p = event.properties;
   const sessionID = typeof p.sessionID === "string" && p.sessionID.trim() ? p.sessionID : "";
+  if (event.type === "session.inbox.enqueued") {
+    const inboxID = typeof p.inboxID === "string" && p.inboxID.trim() ? p.inboxID : "";
+    const item = record(p.item);
+    const payload = record(item.payload);
+    const text = typeof payload.text === "string" ? capPromptText(payload.text) : "";
+    if (!sessionID || !inboxID || item.type !== "user" || !text.trim()) return null;
+    return { ...event, type: "session.inbox.user_prompt", properties: { sessionID, inboxID, text } };
+  }
   if (event.type === "session.execution.started") {
     return sessionID ? { ...event, type: "session.status", properties: { sessionID, status: { type: "busy" } } } : null;
   }
@@ -184,4 +197,14 @@ function normalizeOpenChamberEvent(event: UpstreamEvent): UpstreamEvent | null {
     type: "message.part.updated",
     properties: { part: { sessionID, messageID, id: partID, type: "text", text } },
   };
+}
+
+/** Cap UTF-16 code units, backing off rather than returning a lone surrogate. */
+export function capPromptText(text: string): string {
+  if (text.length <= 4000) return text;
+  let end = 4000;
+  const last = text.charCodeAt(end - 1);
+  const next = text.charCodeAt(end);
+  if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) end--;
+  return text.slice(0, end);
 }

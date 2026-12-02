@@ -91,8 +91,9 @@ available if the secondary one is offline.
 
 - **Session list** across all OpenChamber projects (worktrees + sandboxes),
   with live busy/idle status
-- **Live streaming**: assistant text deltas, tool start/end with summaries,
-  and a final `result` when the turn finishes (driven by OpenChamber's
+- **Live streaming**: assistant text deltas, prompts typed in OpenChamber as
+  plain text (up to 4,000 UTF-16 code units; attachments and other metadata are
+  not forwarded), tool start/end with summaries, and a final `result` when the turn finishes (driven by OpenChamber's
   `/api/global/event`, with an optional second local event feed). Tool cards are quiet by
   default: read-only tools (reads, greps, todos) are hidden and action tools
   get compact single-line summaries (`npm run build`, `app.ts +12`);

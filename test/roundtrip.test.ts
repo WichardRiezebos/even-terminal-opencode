@@ -20,6 +20,9 @@ interface Stub {
   setMessages(list: unknown): void;
   pushEvent(payload: unknown): void;
   waitEventReady(): Promise<void>;
+  holdPromptResponses(): void;
+  waitHeldPromptResponses(count: number): Promise<void>;
+  releasePromptResponse(index: number): void;
   close(): Promise<void>;
   closeAllConnections(): void;
 }
@@ -36,6 +39,9 @@ function startStub(eventStatus = 200): Promise<Stub> {
   const sseClients = new Set<ServerResponse>();
   let resolveEventReady!: () => void;
   const eventReady = new Promise<void>((resolve) => (resolveEventReady = resolve));
+  let holdPrompts = false;
+  const heldPrompts: ServerResponse[] = [];
+  const promptWaiters: Array<{ count: number; resolve: () => void }> = [];
 
   const server: Server = createServer((req, res) => {
     void handle(req, res);
@@ -78,6 +84,15 @@ function startStub(eventStatus = 200): Promise<Stub> {
       createdSessions.push({ id: "ses_new1" });
       return send(res, { id: "ses_new1", title: "New chat", directory: "/tmp/project" });
     }
+    if (url.pathname.endsWith("/prompt_async") && holdPrompts) {
+      heldPrompts.push(res);
+      for (let i = promptWaiters.length - 1; i >= 0; i--) {
+        if (heldPrompts.length >= promptWaiters[i]!.count) {
+          promptWaiters.splice(i, 1)[0]!.resolve();
+        }
+      }
+      return;
+    }
     // capture reply routes, then ack
     send(res, { ok: true });
   }
@@ -104,6 +119,18 @@ function startStub(eventStatus = 200): Promise<Stub> {
           for (const client of sseClients) client.write(`data: ${JSON.stringify({ payload })}\n\n`);
         },
         waitEventReady: () => eventReady,
+        holdPromptResponses: () => { holdPrompts = true; },
+        waitHeldPromptResponses: (count) => heldPrompts.length >= count
+          ? Promise.resolve()
+          : new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error("timed out waiting for held prompts")), 2000);
+              promptWaiters.push({ count, resolve: () => { clearTimeout(timer); resolve(); } });
+            }),
+        releasePromptResponse: (index) => {
+          const response = heldPrompts.splice(index, 1)[0];
+          if (!response) throw new Error(`no held prompt response at index ${index}`);
+          send(response, { ok: true });
+        },
         close: () => new Promise((r) => server.close(() => r())),
         closeAllConnections: () => server.closeAllConnections(),
       });
@@ -737,6 +764,222 @@ test("current OpenChamber turn streams while open", async () => {
     assert.equal(types.indexOf("text_delta") < types.indexOf("result"), true);
     assert.equal((seen.at(-1) as { text: string }).text, "streamed before completion");
     assert.doesNotMatch(JSON.stringify(seen), /wrong session|private reasoning|private tool input/);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native prompts appear while open", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    let ready!: () => void;
+    let promptDelivered!: () => void;
+    const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
+    const promptSeen = new Promise<void>((resolve) => (promptDelivered = resolve));
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (message) => message.type === "text_delta",
+      timeoutMs: 3000,
+      onReady: ready,
+      onMessage: (message) => {
+        if (message.type === "user_prompt" && (message as { text: string }).text === "from OpenChamber") {
+          promptDelivered();
+        }
+      },
+    });
+    const stillOpen = phase.then(() => {
+      throw new Error("SSE collection ended before the expected prompt/delta");
+    });
+    await Promise.race([subscriberReady, stillOpen]);
+    const enqueue = {
+      id: "inbox-first",
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID: "ses1",
+        inboxID: "inbox1",
+        item: { type: "user", payload: { text: "from OpenChamber" } },
+      },
+    };
+    rig.stub.pushEvent(enqueue);
+    await Promise.race([promptSeen, stillOpen]);
+    // A different transport event ID must not bypass the inbox replay guard.
+    rig.stub.pushEvent({ ...enqueue, id: "inbox-replayed-with-new-event-id" });
+    rig.stub.pushEvent({
+      id: "assistant-after-prompt",
+      type: "session.text.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant-1", ordinal: 0, delta: "reply" },
+    });
+    const seen = await phase;
+    const prompts = seen.filter((message) => message.type === "user_prompt");
+    const deltas = seen.filter((message) => message.type === "text_delta");
+    assert.equal(prompts.length, 1, "the same inbox ID is rendered only once");
+    assert.equal(prompts[0]!.text, "from OpenChamber");
+    assert.equal(deltas.length, 1);
+    assert.equal(deltas[0]!.text, "reply");
+    assert.ok(seen.indexOf(prompts[0]!) < seen.indexOf(deltas[0]!));
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native prompt echo is primary-only and distinct inbox IDs remain visible", async () => {
+  const rig = await startRig(true);
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    let ready!: () => void;
+    let resolvePrompts!: () => void;
+    const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
+    const promptsSeen = new Promise<void>((resolve) => (resolvePrompts = resolve));
+    let promptCount = 0;
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (message) => message.type === "user_prompt" && promptCount >= 3,
+      timeoutMs: 3000,
+      onReady: ready,
+      onMessage: (message) => {
+        if (message.type === "user_prompt") {
+          promptCount++;
+          if (promptCount >= 3) resolvePrompts();
+        }
+      },
+    });
+    await Promise.race([subscriberReady, phase.then(() => { throw new Error("SSE ended before ready"); })]);
+    await rig.stub.waitEventReady();
+    await rig.secondaryStub!.waitEventReady();
+    await rig.provider.prompt("ses1", "same prompt");
+    const inbox = (id: string) => ({
+      id: `event-${id}`,
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: id, item: { type: "user", payload: { text: "same prompt" } } },
+    });
+    rig.stub.pushEvent(inbox("primary-echo"));
+    rig.stub.pushEvent(inbox("primary-distinct"));
+    rig.secondaryStub!.pushEvent(inbox("secondary-distinct"));
+    await Promise.race([promptsSeen, phase.then(() => { throw new Error("SSE ended before prompts arrived"); })]);
+    const seen = await phase;
+    const prompts = seen.filter((message) => message.type === "user_prompt");
+    assert.equal(prompts.length, 3, "one optimistic prompt plus two real external prompts");
+    assert.deepEqual(prompts.map((message) => message.text), ["same prompt", "same prompt", "same prompt"]);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("concurrent identical prompts match only accepted per-request echoes", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    rig.stub.holdPromptResponses();
+    let ready!: () => void;
+    let resolveThird!: () => void;
+    let resolveFourth!: () => void;
+    const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
+    const thirdPrompt = new Promise<void>((resolve) => (resolveThird = resolve));
+    const fourthPrompt = new Promise<void>((resolve) => (resolveFourth = resolve));
+    let promptCount = 0;
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (message) => message.type === "text_delta",
+      timeoutMs: 5000,
+      onReady: ready,
+      onMessage: (message) => {
+        if (message.type === "user_prompt") {
+          promptCount++;
+          if (promptCount >= 3) resolveThird();
+          if (promptCount >= 4) resolveFourth();
+        }
+      },
+    });
+    await Promise.race([subscriberReady, phase.then(() => { throw new Error("SSE ended before ready"); })]);
+    await rig.stub.waitEventReady();
+    const first = rig.provider.prompt("ses1", "concurrent same");
+    const second = rig.provider.prompt("ses1", "concurrent same");
+    await rig.stub.waitHeldPromptResponses(2);
+    rig.stub.releasePromptResponse(1);
+    await second;
+    rig.stub.pushEvent({
+      id: "concurrent-echo",
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: "concurrent-echo", item: { type: "user", payload: { text: "concurrent same" } } },
+    });
+    rig.stub.pushEvent({
+      id: "while-first-pending",
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: "while-first-pending", item: { type: "user", payload: { text: "concurrent same" } } },
+    });
+    await Promise.race([thirdPrompt, phase.then(() => { throw new Error("SSE ended before pre-acceptance prompt"); })]);
+    rig.stub.releasePromptResponse(0);
+    await first;
+    rig.stub.pushEvent({
+      id: "first-local-echo",
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: "first-local-echo", item: { type: "user", payload: { text: "concurrent same" } } },
+    });
+    rig.stub.pushEvent({
+      id: "after-echoes",
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: "after-echoes", item: { type: "user", payload: { text: "concurrent same" } } },
+    });
+    await Promise.race([fourthPrompt, phase.then(() => { throw new Error("SSE ended before distinct prompt"); })]);
+    rig.stub.pushEvent({
+      id: "after-concurrent-prompts-delta",
+      type: "session.text.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant", ordinal: 0, delta: "reply" },
+    });
+    const seen = await phase;
+    assert.equal(seen.filter((message) => message.type === "user_prompt").length, 4);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("same-text inbox event before prompt acceptance stays visible", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    rig.stub.holdPromptResponses();
+    let ready!: () => void;
+    let resolveNativePrompt!: () => void;
+    const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
+    const nativePromptSeen = new Promise<void>((resolve) => (resolveNativePrompt = resolve));
+    let promptCount = 0;
+    const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (message) => message.type === "text_delta",
+      timeoutMs: 3000,
+      onReady: ready,
+      onMessage: (message) => {
+        if (message.type === "user_prompt" && ++promptCount === 2) resolveNativePrompt();
+      },
+    });
+    await Promise.race([subscriberReady, phase.then(() => { throw new Error("SSE ended before ready"); })]);
+    await rig.stub.waitEventReady();
+    const sending = rig.provider.prompt("ses1", "same text");
+    await rig.stub.waitHeldPromptResponses(1);
+    rig.stub.pushEvent({
+      id: "before-acceptance",
+      type: "session.inbox.enqueued",
+      data: {
+        sessionID: "ses1",
+        inboxID: "before-acceptance",
+        item: { type: "user", payload: { text: "same text" } },
+      },
+    });
+    await Promise.race([
+      nativePromptSeen,
+      phase.then(() => { throw new Error("SSE ended before native prompt"); }),
+    ]);
+    rig.stub.releasePromptResponse(0);
+    await sending;
+    rig.stub.pushEvent({
+      id: "after-acceptance-delta",
+      type: "session.text.delta",
+      data: { sessionID: "ses1", assistantMessageID: "assistant", ordinal: 0, delta: "reply" },
+    });
+    const seen = await phase;
+    assert.equal(seen.filter((message) => message.type === "user_prompt").length, 2);
+    assert.equal((seen.filter((message) => message.type === "user_prompt")[1] as { text: string }).text, "same text");
   } finally {
     await rig.close();
   }

@@ -92,6 +92,56 @@ test("SSE parser accepts split CRLF frames and V2 allowlisted event data", () =>
   }))?.properties.status, { type: "idle" });
 });
 
+test("native inbox events expose only validated capped plain user text", () => {
+  const valid = parseUpstreamEvent(JSON.stringify({
+    id: "inbox-event",
+    type: "session.inbox.enqueued",
+    data: {
+      sessionID: "s",
+      inboxID: "inbox-1",
+      item: { type: "user", payload: { text: "  hello  ", attachments: [{ secret: "hidden" }] }, metadata: { secret: "hidden" } },
+    },
+  }));
+  assert.equal(valid?.type, "session.inbox.user_prompt");
+  assert.deepEqual(valid?.properties, { sessionID: "s", inboxID: "inbox-1", text: "  hello  " });
+  assert.doesNotMatch(JSON.stringify(valid), /attachment|secret|metadata/);
+
+  for (const data of [
+    { sessionID: "s", inboxID: "i", item: { type: "assistant", payload: { text: "synthetic" } } },
+    { sessionID: "s", inboxID: "i", item: { type: "user", payload: { text: " " } } },
+    { sessionID: "s", inboxID: "i", item: { type: "user", payload: { text: 12 } } },
+    { sessionID: "s", inboxID: "", item: { type: "user", payload: { text: "missing id" } } },
+    { sessionID: "", inboxID: "i", item: { type: "user", payload: { text: "missing session" } } },
+  ]) {
+    assert.equal(parseUpstreamEvent(JSON.stringify({ type: "session.inbox.enqueued", data })), null);
+  }
+  const attachmentText = parseUpstreamEvent(JSON.stringify({
+    type: "session.inbox.enqueued",
+    data: {
+      sessionID: "s",
+      inboxID: "attachment-text",
+      item: { type: "user", payload: { text: "keep plain text", attachments: [{ secret: "hidden" }] } },
+    },
+  }));
+  assert.deepEqual(attachmentText?.properties, {
+    sessionID: "s", inboxID: "attachment-text", text: "keep plain text",
+  });
+  assert.doesNotMatch(JSON.stringify(attachmentText), /attachments|secret/);
+  assert.equal(parseUpstreamEvent(JSON.stringify({
+    type: "session.inbox.user_prompt",
+    properties: { sessionID: "s", inboxID: "i", text: "bypass" },
+  })), null, "internal event shape must not be accepted from upstream");
+
+  const boundary = `${"a".repeat(3999)}😀tail`;
+  const capped = parseUpstreamEvent(JSON.stringify({
+    type: "session.inbox.enqueued",
+    data: { sessionID: "s", inboxID: "i", item: { type: "user", payload: { text: boundary } } },
+  }))!;
+  const text = capped.properties.text as string;
+  assert.equal(text.length, 3999);
+  assert.ok(!/[\uD800-\uDBFF]$/.test(text));
+});
+
 test("connectUpstream reconnects with backoff and dispatches events", async () => {
   const received: UpstreamEvent[] = [];
   let connections = 0;
