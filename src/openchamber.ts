@@ -2,6 +2,7 @@
 // OpenChamber desktop app (v1.22) — see vendor/ README notes.
 
 import { execFileSync } from "node:child_process";
+import { isLocalEventUrl } from "./sse.ts";
 
 export interface OcSession {
   id: string;
@@ -143,6 +144,36 @@ export class OpenChamberClient {
   constructor(base: string, fetchImpl: typeof fetch = fetch) {
     this.base = base;
     this.fetchImpl = fetchImpl;
+  }
+
+  /** Submit a native form answer to this configured OpenChamber origin only. */
+  async replyForm(sessionId: string, formId: string, value: string, secondary?: { url: string; authorization: string }): Promise<number> {
+    if (secondary && !isLocalEventUrl(secondary.url)) throw new Error("Invalid configured secondary event endpoint");
+    const base = secondary ? new URL(secondary.url).origin : this.base;
+    const authorization = secondary?.authorization;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
+    try {
+      const response = await this.fetchImpl(
+        `${base}/api/session/${encodeURIComponent(sessionId)}/form/${encodeURIComponent(formId)}/reply`,
+        {
+          method: "POST",
+          redirect: "error",
+          signal: controller.signal,
+          headers: { Accept: "application/json", "Content-Type": "application/json", ...(authorization ? { Authorization: authorization } : {}) },
+          body: JSON.stringify({ answer: { q0: value } }),
+        },
+      );
+      if (response.status !== 204) {
+        await response.body?.cancel();
+        throw Object.assign(new Error("OpenChamber form reply was not accepted"), {
+          statusCode: response.status === 404 || response.status === 409 ? response.status : 502,
+        });
+      }
+      return response.status;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   // ── direct opencode server access ─────────────────────

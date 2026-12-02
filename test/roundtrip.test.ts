@@ -5,12 +5,13 @@ import { tmpdir } from "node:os";
 import { MessageHub } from "../src/hub.ts";
 import { OpenChamberClient } from "../src/openchamber.ts";
 import { createOpencodeProvider } from "../src/provider.ts";
+import { normalizeQuestionForm } from "../src/questions.ts";
 
 // ── stub OpenChamber ────────────────────────────────────
 
 interface Stub {
   url: string;
-  requests: Array<{ path: string; body: unknown }>;
+  requests: Array<{ path: string; body: unknown; authorization?: string }>;
   setSessions(list: unknown): void;
   setPermissions(list: unknown[]): void;
   setQuestions(list: unknown[]): void;
@@ -23,12 +24,15 @@ interface Stub {
   holdPromptResponses(): void;
   waitHeldPromptResponses(count: number): Promise<void>;
   releasePromptResponse(index: number): void;
+  holdFormResponses(): void;
+  waitHeldFormResponses(count: number): Promise<void>;
+  releaseFormResponse(index: number, status?: number): void;
   close(): Promise<void>;
   closeAllConnections(): void;
 }
 
 function startStub(eventStatus = 200): Promise<Stub> {
-  const requests: Array<{ path: string; body: unknown }> = [];
+  const requests: Array<{ path: string; body: unknown; authorization?: string }> = [];
   let sessions: unknown[] = [];
   let permissions: unknown[] = [];
   let questions: unknown[] = [];
@@ -41,6 +45,9 @@ function startStub(eventStatus = 200): Promise<Stub> {
   const eventReady = new Promise<void>((resolve) => (resolveEventReady = resolve));
   let holdPrompts = false;
   const heldPrompts: ServerResponse[] = [];
+  let holdForms = false;
+  const heldForms: ServerResponse[] = [];
+  const formWaiters: Array<{ count: number; resolve: () => void }> = [];
   const promptWaiters: Array<{ count: number; resolve: () => void }> = [];
 
   const server: Server = createServer((req, res) => {
@@ -52,7 +59,7 @@ function startStub(eventStatus = 200): Promise<Stub> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
-    requests.push({ path: url.pathname, body });
+    requests.push({ path: url.pathname, body, authorization: req.headers.authorization });
 
     if (url.pathname === "/api/session" && req.method === "GET") {
       const dir = url.searchParams.get("directory");
@@ -93,6 +100,17 @@ function startStub(eventStatus = 200): Promise<Stub> {
       }
       return;
     }
+    if (url.pathname.includes("/form/") && url.pathname.endsWith("/reply") && holdForms) {
+      heldForms.push(res);
+      for (let i = formWaiters.length - 1; i >= 0; i--) {
+        if (heldForms.length >= formWaiters[i]!.count) formWaiters.splice(i, 1)[0]!.resolve();
+      }
+      return;
+    }
+    if (url.pathname.includes("/form/") && url.pathname.endsWith("/reply")) {
+      res.writeHead(204).end();
+      return;
+    }
     // capture reply routes, then ack
     send(res, { ok: true });
   }
@@ -130,6 +148,18 @@ function startStub(eventStatus = 200): Promise<Stub> {
           const response = heldPrompts.splice(index, 1)[0];
           if (!response) throw new Error(`no held prompt response at index ${index}`);
           send(response, { ok: true });
+        },
+        holdFormResponses: () => { holdForms = true; },
+        waitHeldFormResponses: (count) => heldForms.length >= count
+          ? Promise.resolve()
+          : new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(() => reject(new Error("timed out waiting for held form replies")), 2000);
+              formWaiters.push({ count, resolve: () => { clearTimeout(timer); resolve(); } });
+            }),
+        releaseFormResponse: (index, status = 204) => {
+          const response = heldForms.splice(index, 1)[0];
+          if (!response) throw new Error(`no held form response at index ${index}`);
+          response.writeHead(status).end();
         },
         close: () => new Promise((r) => server.close(() => r())),
         closeAllConnections: () => server.closeAllConnections(),
@@ -251,6 +281,27 @@ async function post(
   });
   const text = await res.text();
   return { status: res.status, json: text ? (JSON.parse(text) as Record<string, unknown>) : {} };
+}
+
+function beforeStreamEnds<T>(value: Promise<T>, stream: Promise<unknown>): Promise<T> {
+  return Promise.race([value, stream.then(() => { throw new Error("SSE ended before expected observation"); })]);
+}
+
+async function observeNativeMessage(
+  rig: Awaited<ReturnType<typeof startRig>>,
+  match: (message: Record<string, unknown>) => boolean,
+  sendEvent: () => void,
+): Promise<Record<string, unknown>> {
+  let signalReady!: () => void;
+  const ready = new Promise<void>((resolve) => { signalReady = resolve; });
+  const stream = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&token=testtoken`, {
+    onReady: signalReady, until: match, timeoutMs: 3000,
+  });
+  await beforeStreamEnds(ready, stream);
+  sendEvent();
+  const matched = (await stream).find(match);
+  assert.ok(matched);
+  return matched;
 }
 
 const TOKEN = "testtoken";
@@ -538,6 +589,268 @@ test("question lifecycle: asked event -> user_question, answer -> OpenChamber re
     const replyCall = rig.stub.requests.find((r) => r.path === "/api/session/ses1/question/quest1/reply");
     assert.ok(replyCall, "expected question reply request");
     assert.deepEqual(replyCall.body, { answers: ["SQLite"] });
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native choice roundtrip holds acknowledgement", async () => {
+  const rig = await startRig(true);
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    let ready!: () => void;
+    let resolveCard!: (message: Record<string, unknown>) => void;
+    let confirmations = 0;
+    const subscriberReady = new Promise<void>((resolve) => { ready = resolve; });
+    const cardSeen = new Promise<Record<string, unknown>>((resolve) => { resolveCard = resolve; });
+    const stream = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&token=testtoken`, {
+      onReady: ready,
+      until: (message) => message.type === "question_answer",
+      timeoutMs: 3000,
+      onMessage: (message) => {
+        if (message.type === "user_question") resolveCard(message);
+        if (message.type === "question_answer") confirmations++;
+      },
+    });
+    await beforeStreamEnds(Promise.all([subscriberReady, rig.stub.waitEventReady(), rig.secondaryStub!.waitEventReady()]), stream);
+    rig.secondaryStub!.holdFormResponses();
+    rig.secondaryStub!.pushEvent({
+      id: "same-envelope",
+      type: "form.created",
+      data: { form: {
+        id: "form-secondary",
+        sessionID: "ses1",
+        metadata: { kind: "question" },
+        fields: [{ key: "q0", type: "string", title: "Color", description: "Pick a color", options: [
+          { label: "Blue", value: "blue" }, { label: "Green", value: "green" },
+        ] }],
+      } },
+    });
+    const message = await beforeStreamEnds(cardSeen, stream);
+    const status = await (await fetch(`${rig.bridgeUrl}/api/status?sessionId=ses1&token=testtoken`)).json() as { state: string };
+    assert.equal(status.state, "awaiting");
+    const question = (message as { questions: Array<{ question: string; header: string }> }).questions[0]!;
+    assert.match(question.question, /^\[Q:[A-Za-z0-9_-]{12}\] /);
+    const marker = question.question.slice(0, question.question.indexOf("] ") + 2);
+    assert.ok(question.header.startsWith(marker));
+    let submitCompleted = false;
+    const submit = post(`${rig.bridgeUrl}/api/question-response`, {
+      sessionId: "ses1",
+      answer: { [question.question]: "Blue" },
+    }).finally(() => { submitCompleted = true; });
+    void submit.catch(() => {});
+    await rig.secondaryStub!.waitHeldFormResponses(1);
+    const request = rig.secondaryStub!.requests.find((entry) => entry.path === "/api/session/ses1/form/form-secondary/reply")!;
+    assert.ok(request);
+    assert.equal(request.authorization, "Basic dGVzdDpmaXh0dXJl");
+    assert.deepEqual(request.body, { answer: { q0: "blue" } });
+    assert.equal(rig.stub.requests.filter((entry) => entry.path.includes("/form/")).length, 0);
+    await observeNativeMessage(rig, (event) => event.type === "status" && event.state === "busy", () => {
+      rig.secondaryStub!.pushEvent({ type: "form.replied", data: { sessionID: "ses1", id: "form-secondary" } });
+      // The next event on the same upstream connection proves settlement was processed.
+      rig.secondaryStub!.pushEvent({ type: "session.status", properties: { sessionID: "ses1", status: { type: "busy" } } });
+    });
+    const during = await (await fetch(`${rig.bridgeUrl}/api/messages?sessionId=ses1&token=testtoken`)).json() as { messages: Array<Record<string, unknown>> };
+    assert.equal(during.messages.some((entry) => entry.type === "user_question"), false, "settled card leaves replay even before the HTTP reply finishes");
+    assert.equal(during.messages.some((entry) => entry.type === "notification"), false, "the pending HTTP answer owns the eventual acknowledgement");
+    assert.equal(submitCompleted, false, "the bridge cannot acknowledge the HTTP request before upstream acceptance");
+    assert.equal(confirmations, 0, "no success event before upstream accepts the form");
+    rig.secondaryStub!.releaseFormResponse(0, 204);
+    assert.equal((await submit).status, 200);
+    const seen = await stream;
+    assert.equal(seen.filter((entry) => entry.type === "question_answer").length, 1);
+    assert.equal(confirmations, 1);
+    const remaining = await (await fetch(`${rig.bridgeUrl}/api/messages?sessionId=ses1&token=testtoken`)).json() as { messages: Array<Record<string, unknown>> };
+    assert.equal(remaining.messages.some((entry) => entry.type === "user_question"), false);
+    assert.equal(remaining.messages.filter((entry) => entry.type === "question_answer").length, 1);
+    const replay = await collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
+      until: (entry) => entry.type === "question_answer",
+    });
+    assert.equal(replay.some((entry) => entry.type === "user_question"), false);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native question normalization rejects duplicate choice values", () => {
+  assert.equal(normalizeQuestionForm({
+    id: "form", sessionID: "ses1", metadata: { kind: "question" },
+    fields: [{
+      key: "q0", type: "string", title: "Choice", description: "Choose",
+      options: [{ label: "A", value: "same" }, { label: "B", value: "same" }],
+    }],
+  }), null);
+});
+
+test("native forms with the same envelope id retain independent runtime provenance", async () => {
+  const rig = await startRig(true);
+  try {
+    rig.stub.setSessions([SESSION_ROW, { ...SESSION_ROW, id: "ses2" }]);
+    await rig.provider.syncNow();
+    await rig.stub.waitEventReady();
+    await rig.secondaryStub!.waitEventReady();
+    let ready1!: () => void;
+    let ready2!: () => void;
+    const subscriber1 = new Promise<void>((resolve) => { ready1 = resolve; });
+    const subscriber2 = new Promise<void>((resolve) => { ready2 = resolve; });
+    const stream1 = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&token=testtoken`, {
+      onReady: ready1, until: (message) => message.type === "user_question", timeoutMs: 2000,
+    });
+    const stream2 = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses2&token=testtoken`, {
+      onReady: ready2, until: (message) => message.type === "user_question", timeoutMs: 2000,
+    });
+    await Promise.all([beforeStreamEnds(subscriber1, stream1), beforeStreamEnds(subscriber2, stream2)]);
+    const form = (id: string, sessionID: string) => ({
+      id, sessionID, metadata: { kind: "question" },
+      fields: [{ key: "q0", type: "string", title: "Choice", description: "Pick one", options: [{ label: "A", value: `${id}-value` }] }],
+    });
+    rig.stub.pushEvent({ id: "same-form-envelope", type: "form.created", properties: { sessionID: "ses1", form: form("primary-form", "ses1") } });
+    rig.secondaryStub!.pushEvent({ id: "same-form-envelope", type: "form.created", data: { form: form("secondary-form", "ses2") } });
+    const [primaryCard, secondaryCard] = await Promise.all([stream1, stream2]);
+    const p = (primaryCard[0] as { questions: Array<{ header: string }> }).questions[0]!.header;
+    const s = (secondaryCard[0] as { questions: Array<{ question: string }> }).questions[0]!.question;
+    assert.equal((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer: JSON.stringify({ [p]: "A" }) })).status, 200);
+    assert.equal((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses2", answer: { [s]: "A" } })).status, 200);
+    assert.ok(rig.stub.requests.some((entry) => entry.path === "/api/session/ses1/form/primary-form/reply"));
+    assert.ok(rig.secondaryStub!.requests.some((entry) => entry.path === "/api/session/ses2/form/secondary-form/reply"));
+    assert.equal(rig.stub.requests.some((entry) => entry.path.includes("secondary-form")), false);
+    assert.equal(rig.secondaryStub!.requests.some((entry) => entry.path.includes("primary-form")), false);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native stale, overlapping and invalid markers never fall through to legacy replies", async () => {
+  const rig = await startRig();
+  try {
+    rig.stub.setSessions([SESSION_ROW, { ...SESSION_ROW, id: "ses2" }]);
+    await rig.provider.syncNow();
+    const open = () => {
+      let notifyReady!: () => void;
+      const ready = new Promise<void>((resolve) => { notifyReady = resolve; });
+      const stream = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&token=testtoken`, {
+        onReady: notifyReady, until: (message) => message.type === "user_question", timeoutMs: 2000,
+      });
+      return { ready: beforeStreamEnds(ready, stream), stream };
+    };
+    const form = (id: string) => ({
+      id, sessionID: "ses1", metadata: { kind: "question" },
+      fields: [{ key: "q0", type: "string", title: "Repeat", description: "Same question", options: [{ label: "Yes", value: "yes" }] }],
+    });
+    const firstStream = open();
+    await firstStream.ready;
+    rig.stub.pushEvent({ type: "form.created", data: { form: form("old-form") } });
+    const first = (await firstStream.stream)[0] as { questions: Array<{ question: string }> };
+    const staleAnswer = { [first.questions[0]!.question]: "Yes" };
+    await observeNativeMessage(rig, (event) => event.type === "notification" && event.message === "Question was answered elsewhere", () => {
+      rig.stub.pushEvent({ type: "form.replied", properties: { sessionID: "ses1", id: "old-form" } });
+    });
+    const settledMessages = await (await fetch(`${rig.bridgeUrl}/api/messages?sessionId=ses1&token=testtoken`)).json() as { messages: Array<Record<string, unknown>> };
+    assert.equal(settledMessages.messages.some((message) => message.type === "user_question"), false);
+    assert.ok(settledMessages.messages.some((message) => message.type === "notification" && message.message === "Question was answered elsewhere"));
+    const secondStream = open();
+    await secondStream.ready;
+    rig.stub.pushEvent({ type: "form.created", data: { form: form("new-form") } });
+    const second = (await secondStream.stream)[0] as { questions: Array<{ question: string }> };
+    assert.notEqual(first.questions[0]!.question, second.questions[0]!.question);
+    assert.notEqual((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer: staleAnswer })).status, 200);
+    assert.notEqual((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses2", answer: { [second.questions[0]!.question]: "Yes" } })).status, 200);
+    assert.equal((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer: "Yes" })).status, 400);
+    assert.equal((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer: { [second.questions[0]!.question]: "unknown" } })).status, 400);
+    assert.equal(rig.stub.requests.some((entry) => entry.path.includes("/form/") || entry.path.includes("/question/")), false);
+
+    await observeNativeMessage(rig, (event) => event.type === "user_question" && event.toolUseId === "legacy-overlap", () => {
+      rig.stub.pushEvent({
+        type: "question.asked",
+        properties: { id: "legacy-overlap", sessionID: "ses1", questions: [{ question: "Legacy", options: [{ label: "Yes" }] }] },
+      });
+    });
+    assert.equal((await post(`${rig.bridgeUrl}/api/question-response`, {
+      sessionId: "ses1", answer: { [second.questions[0]!.question]: "Yes" },
+    })).status, 409);
+    assert.equal(rig.stub.requests.some((entry) => entry.path.includes("/form/") || entry.path.includes("/question/")), false);
+    await observeNativeMessage(rig, (event) => event.type === "notification" && event.message === "Question timed out or answered elsewhere", () => {
+      rig.stub.pushEvent({ type: "question.replied", properties: { sessionID: "ses1", requestID: "legacy-overlap" } });
+    });
+
+    const thirdStream = open();
+    await thirdStream.ready;
+    rig.stub.pushEvent({ type: "form.created", data: { form: form("third-form") } });
+    const fourthStream = open();
+    await fourthStream.ready;
+    rig.stub.pushEvent({ type: "form.created", data: { form: form("fourth-form") } });
+    const [third, fourth] = await Promise.all([thirdStream.stream, fourthStream.stream]);
+    const thirdQuestion = (third[0] as { questions: Array<{ question: string }> }).questions[0]!.question;
+    const fourthQuestion = (fourth[0] as { questions: Array<{ question: string }> }).questions[0]!.question;
+    assert.notEqual((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer: { [thirdQuestion]: "Yes" } })).status, 200);
+    assert.notEqual((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer: { [fourthQuestion]: "Yes" } })).status, 200);
+    assert.equal(rig.stub.requests.some((entry) => entry.path.includes("/form/") || entry.path.includes("/question/")), false);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native transient reply stays retryable; duplicate in-flight reply is rejected", async () => {
+  const rig = await startRig(true);
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    const stream = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&token=testtoken`, {
+      until: (message) => message.type === "question_answer", timeoutMs: 3000,
+    });
+    await rig.secondaryStub!.waitEventReady();
+    rig.secondaryStub!.holdFormResponses();
+    const q = await observeNativeMessage(rig, (event) => event.type === "user_question", () => rig.secondaryStub!.pushEvent({
+      type: "form.created",
+      data: { form: {
+        id: "retry-form", sessionID: "ses1", metadata: { kind: "question" },
+        fields: [{ key: "q0", type: "string", title: "Pick", description: "Pick one", options: [{ label: "Blue", value: "blue" }] }],
+      } },
+    }));
+    const answer = { [(q as { questions: Array<{ question: string }> }).questions[0]!.question]: "Blue" };
+    const first = post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer });
+    await rig.secondaryStub!.waitHeldFormResponses(1);
+    assert.equal((await post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer })).status, 409);
+    rig.secondaryStub!.releaseFormResponse(0, 503);
+    assert.equal((await first).status, 502);
+    const afterFailure = await (await fetch(`${rig.bridgeUrl}/api/messages?sessionId=ses1&token=testtoken`)).json() as { messages: Array<Record<string, unknown>> };
+    assert.ok(afterFailure.messages.some((message) => message.type === "user_question"));
+    assert.equal(afterFailure.messages.some((message) => message.type === "question_answer"), false);
+    const retry = post(`${rig.bridgeUrl}/api/question-response`, { sessionId: "ses1", answer });
+    await rig.secondaryStub!.waitHeldFormResponses(1);
+    rig.secondaryStub!.releaseFormResponse(0, 204);
+    assert.equal((await retry).status, 200);
+    const seen = await stream;
+    assert.equal(seen.filter((message) => message.type === "question_answer").length, 1);
+  } finally {
+    await rig.close();
+  }
+});
+
+test("native upstream 404 clears only its exact replay card without confirmation", async () => {
+  const rig = await startRig(true);
+  try {
+    rig.stub.setSessions([SESSION_ROW]);
+    await rig.provider.syncNow();
+    await rig.secondaryStub!.waitEventReady();
+    rig.secondaryStub!.holdFormResponses();
+    const question = await observeNativeMessage(rig, (event) => event.type === "user_question", () => rig.secondaryStub!.pushEvent({
+      type: "form.created",
+      data: { form: {
+        id: "gone-form", sessionID: "ses1", metadata: { kind: "question" },
+        fields: [{ key: "q0", type: "string", title: "Pick", description: "Pick one", options: [{ label: "A", value: "a" }] }],
+      } },
+    }));
+    const submit = post(`${rig.bridgeUrl}/api/question-response`, {
+      sessionId: "ses1", answer: { [(question as { questions: Array<{ question: string }> }).questions[0]!.question]: "A" },
+    });
+    await rig.secondaryStub!.waitHeldFormResponses(1);
+    rig.secondaryStub!.releaseFormResponse(0, 404);
+    assert.equal((await submit).status, 404);
+    const after = await (await fetch(`${rig.bridgeUrl}/api/messages?sessionId=ses1&token=testtoken`)).json() as { messages: Array<Record<string, unknown>> };
+    assert.equal(after.messages.some((message) => message.type === "user_question"), false);
+    assert.equal(after.messages.some((message) => message.type === "question_answer"), false);
   } finally {
     await rig.close();
   }

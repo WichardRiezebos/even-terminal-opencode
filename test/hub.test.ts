@@ -32,3 +32,18 @@ test("after idle, trimming resumes normally", () => {
   assert.equal(first.type, "user_prompt");
   assert.equal((first as { text: string }).text, "turn two");
 });
+
+test("removing a settled question card preserves unrelated replay items", () => {
+  const hub = new MessageHub();
+  const before = hub.emit("s", { type: "notification", message: "before" });
+  const question = hub.emit("s", {
+    type: "user_question",
+    questions: [{ question: "marked", header: "marked", options: [{ label: "A", description: "" }] }],
+    toolUseId: "form-1",
+  });
+  const after = hub.emit("s", { type: "notification", message: "after" });
+  assert.equal(hub.removeMessage("s", question), true);
+  assert.equal(hub.removeMessage("s", question), false);
+  assert.deepEqual(hub.getMessages("s", 0).map((message) => message.id), [before, after]);
+  assert.deepEqual(hub.getMessages("s", 0).map((message) => message.type), ["notification", "notification"]);
+});

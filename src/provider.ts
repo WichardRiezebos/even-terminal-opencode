@@ -14,6 +14,7 @@ import { MessageHub } from "./hub.ts";
 import { OpenChamberClient, type OcMessage, type OcSession } from "./openchamber.ts";
 import { capPromptText, connectUpstream, type UpstreamEvent } from "./sse.ts";
 import { DeltaCoalescer } from "./throttle.ts";
+import { normalizeQuestionForm, markedQuestion, decodeMarkedChoice, hasQuestionMarker, isNativeQuestionId, type NativeChoice } from "./questions.ts";
 import {
   OpencodeEventTranslator,
   decisionToResponse,
@@ -125,6 +126,8 @@ export function createOpencodeProvider(
   // pending asks keyed by requestId — a session can have several at once
   const pendingPermission = new Map<string, PendingAsk>();
   const pendingQuestion = new Map<string, PendingAsk>();
+  const nativeQuestions = new Map<string, { choice: NativeChoice; marker: string; messageId: number; busy: boolean; settledDuringReply: boolean; origin: "primary" | "secondary" }>();
+  const settledForms = new Set<string>();
   /** `${kind}:${sessionId}` -> FIFO requestIds */
   const askQueues = new Map<string, string[]>();
   const busySessions = new Set<string>();
@@ -221,6 +224,37 @@ export function createOpencodeProvider(
   }
 
   function handleUpstreamEvent(event: UpstreamEvent): void {
+    const props = event.properties ?? {};
+    if (event.type === "form.created") {
+      const choice = normalizeQuestionForm(props.form);
+      if (choice) {
+        const key = `${event.source ?? "primary"}\0${choice.sessionId}\0${choice.formId}`;
+        if (!nativeQuestions.has(key) && !settledForms.has(key)) {
+          const { msg, marker } = markedQuestion(choice);
+          coalescer.flush(choice.sessionId);
+          const messageId = hub.emit(choice.sessionId, msg);
+          nativeQuestions.set(key, { choice, marker, messageId, busy: false, settledDuringReply: false, origin: event.source ?? "primary" });
+        }
+      }
+      return;
+    }
+    if (event.type === "form.settled" || event.type === "form.replied" || event.type === "form.cancelled") {
+      const sessionId = str(props.sessionID);
+      const formId = str(props.formID) || str(props.id);
+      if (!isNativeQuestionId(sessionId) || !isNativeQuestionId(formId)) return;
+      const key = `${event.source ?? "primary"}\0${sessionId}\0${formId}`;
+      if (settledForms.has(key) && !nativeQuestions.has(key)) return;
+      const pending = nativeQuestions.get(key);
+      if (pending?.busy) {
+        pending.settledDuringReply = true;
+        hub.removeMessage(sessionId, pending.messageId);
+        rememberSettled(key);
+        return;
+      }
+      if (pending) settleNative(key, sessionId, pending, true);
+      else rememberSettled(key);
+      return;
+    }
     if (deduplicateEventIds && event.id?.trim()) {
       if (seenEventIds.has(event.id)) return;
       seenEventIds.add(event.id);
@@ -369,6 +403,27 @@ export function createOpencodeProvider(
     if (idx !== -1) queue.splice(idx, 1);
   }
 
+  function pendingQuestionHasSession(sessionId: string): boolean {
+    return [...pendingQuestion.values()].some((entry) => entry.sessionId === sessionId);
+  }
+
+  function rememberSettled(key: string): void {
+    settledForms.add(key);
+    if (settledForms.size > 512) settledForms.delete(settledForms.values().next().value!);
+  }
+
+  function settleNative(
+    key: string,
+    sessionId: string,
+    pending: { messageId: number; busy: boolean; settledDuringReply: boolean },
+    notify: boolean,
+  ): void {
+    nativeQuestions.delete(key);
+    hub.removeMessage(sessionId, pending.messageId);
+    rememberSettled(key);
+    if (notify) emit(sessionId, { type: "notification", title: "Question", message: "Question was answered elsewhere" });
+  }
+
   function pendingByKind(kind: "permission" | "question"): Map<string, PendingAsk> {
     return kind === "permission" ? pendingPermission : pendingQuestion;
   }
@@ -404,6 +459,9 @@ export function createOpencodeProvider(
     }
     for (const entry of pendingQuestion.values()) {
       if (entry.sessionId === sessionId) return true;
+    }
+    for (const entry of nativeQuestions.values()) {
+      if (entry.choice.sessionId === sessionId && !entry.settledDuringReply) return true;
     }
     return false;
   }
@@ -716,11 +774,41 @@ export function createOpencodeProvider(
         });
     },
 
-    respondQuestion(id, answer) {
+    async respondQuestion(id, answer) {
+      const candidates = [...nativeQuestions.entries()].filter(([, pending]) => pending.choice.sessionId === id);
+      const marked = hasQuestionMarker(answer);
+      if (marked) {
+        if (candidates.length !== 1 || pendingQuestionHasSession(id)) throw Object.assign(new Error("Ambiguous question response"), { statusCode: 409 });
+        const [key, pending] = candidates[0]!;
+        const selected = decodeMarkedChoice(answer, pending.marker, pending.choice);
+        if (selected === null) throw Object.assign(new Error("Invalid question choice"), { statusCode: 400 });
+        if (pending.busy) throw Object.assign(new Error("Question response in flight"), { statusCode: 409 });
+        pending.busy = true;
+        try {
+          const secondary = pending.origin === "secondary" ? opts.secondaryEvent : undefined;
+          if (pending.origin === "secondary" && !secondary) throw Object.assign(new Error("Question origin unavailable"), { statusCode: 502 });
+          await oc.replyForm(id, pending.choice.formId, selected.value, secondary);
+        } catch (error) {
+          pending.busy = false;
+          const statusCode = (error as { statusCode?: number }).statusCode;
+          if (statusCode === 404 || statusCode === 409) {
+            settleNative(key, id, pending, false);
+          } else if (pending.settledDuringReply) {
+            settleNative(key, id, pending, true);
+          }
+          throw Object.assign(new Error("Question response was not accepted"), { statusCode: statusCode ?? 502 });
+        }
+        nativeQuestions.delete(key);
+        hub.removeMessage(id, pending.messageId);
+        rememberSettled(key);
+        emit(id, { type: "question_answer", answers: { [pending.marker + pending.choice.prompt]: selected.label } });
+        return 200;
+      }
+      if (candidates.length) throw Object.assign(new Error("Native question requires its marked choice"), { statusCode: 400 });
       const pending = shiftAsk("question", id);
       if (!pending) return;
       clearPending("question", id, pending.requestId);
-      const answers = parseQuestionAnswer(answer, pending.questions);
+      const answers = parseQuestionAnswer(typeof answer === "string" ? answer : "skip", pending.questions);
       const answerMap: Record<string, string> = {};
       pending.questions.forEach((q, i) => {
         answerMap[q.question ?? q.header ?? `q${i}`] = answers[i] ?? "";

@@ -265,7 +265,7 @@ export function createBridgeServer(opts: BridgeServerOptions): Server {
     if (req.method === "POST" && path === "/api/question-response") {
       const body = await readBody(req);
       const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
-      const answer = typeof body.answer === "string" ? body.answer : "skip";
+      const answer = body.answer;
       if (!sessionId) {
         json(res, 400, { error: "Missing 'sessionId'" });
         return;
@@ -274,8 +274,13 @@ export function createBridgeServer(opts: BridgeServerOptions): Server {
         json(res, 404, { error: "Session not found" });
         return;
       }
-      provider.respondQuestion(sessionId, answer);
-      json(res, 200, { ok: true });
+      try {
+        const status = await provider.respondQuestion(sessionId, answer);
+        json(res, status ?? 200, { ok: true });
+      } catch (error) {
+        const status = (error as { statusCode?: number }).statusCode ?? 502;
+        json(res, status, { error: status >= 500 ? "Question response was not accepted" : (error as Error).message });
+      }
       return;
     }
 

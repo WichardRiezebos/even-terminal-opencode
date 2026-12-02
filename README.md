@@ -149,6 +149,7 @@ Message types rendered by the glasses (verified against the vendored
 - `GET /api/permission` — pending permission requests
 - `POST /api/session/{id}/permission/{requestID}/reply` — `{response: once|always|reject}`
 - `POST /api/session/{id}/question/{requestID}/reply|reject`
+- `POST /api/session/{id}/form/{formID}/reply` — native single-choice question forms, `{answer:{q0:value}}`
 - `POST /api/session/{id}/interrupt`
 - `GET /api/global/event` — SSE event stream for all servers
 
@@ -163,6 +164,9 @@ Message types rendered by the glasses (verified against the vendored
   `question.asked`, `*replied`/`*rejected`) — REST snapshots
   (`/api/permission`, `/api/question`) are only a fallback, refreshed on
   every (re)connect and every 30 s
+- Live native single-choice question forms are tracked by their issuing event
+  runtime and answered only after an exact-origin form reply returns HTTP 204.
+  The G2 may require leaving and reopening a session before a live card appears.
 - Per-session ring buffers capped at 500 messages; translator state pruned;
   tool outputs in `tool_end` trimmed to 500 chars
 - Reconnects use exponential backoff (500 ms → 30 s, ±20 % jitter) and
@@ -171,17 +175,20 @@ Message types rendered by the glasses (verified against the vendored
 ## Tests
 
 ```bash
-npm test        # node --test (29 tests: translation, mapping, backoff,
+npm test        # node --test (translation, mapping, backoff,
                 # coalescing, and a full HTTP/SSE round-trip against a stub)
 npm run typecheck
 ```
 
 ## Known limitations
 
-- Questions (opencode ask-user) surface via `question.asked` events and the
-  `GET /api/question` snapshot; answers go to
-  `/api/session/{id}/question/{requestID}/reply`. Voice/quick answers also
-  always work as plain prompts.
+- Legacy questions (opencode ask-user) surface via `question.asked` events and
+  the `GET /api/question` snapshot; answers go to
+  `/api/session/{id}/question/{requestID}/reply`. Live native single-choice
+  forms are supported only for the verified `question` form with one `q0`
+  enumerated string field. Snapshot recovery for native forms, multiselect,
+  custom/free-text choices, and optional notes are not supported. A native card
+  not shown live by the G2 may require leaving and reopening the session.
 - Presenting as provider `claude` is cosmetic; the model shown in the app
   comes from the most recent session's model.
 - Direct LAN HTTP is unencrypted; reserve it for trusted Wi-Fi. Tailscale is
