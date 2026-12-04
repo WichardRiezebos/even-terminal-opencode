@@ -49,6 +49,16 @@ export class MessageHub {
     return s.messages.filter((m) => m.id > after).map((m) => ({ id: m.id, ...m.msg }));
   }
 
+  /** Remove one replay item without disturbing unrelated messages or clients. */
+  removeMessage(sessionId: string, id: number): boolean {
+    const bucket = this.sessions.get(sessionId);
+    if (!bucket) return false;
+    const index = bucket.messages.findIndex((entry) => entry.id === id);
+    if (index < 0) return false;
+    bucket.messages.splice(index, 1);
+    return true;
+  }
+
   /** Replay+subscribe; returns a disposer for the client. */
   subscribe(
     sessionId: string,

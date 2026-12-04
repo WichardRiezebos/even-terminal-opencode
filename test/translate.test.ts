@@ -98,6 +98,44 @@ test("tool_end without seen start emits start+end pair", () => {
   );
 });
 
+test("native tool cards use only scoped safe identity and terminal outcome", () => {
+  const translator = new OpencodeEventTranslator("", true);
+  const start = (sessionID: string, toolUseID: string, name: string, extra = {}) => ({
+    type: "native.tool.started",
+    properties: { sessionID, toolUseID, name, ...extra },
+  });
+  const end = (sessionID: string, toolUseID: string, status: string, extra = {}) => ({
+    type: "native.tool.ended",
+    properties: { sessionID, toolUseID, status, ...extra },
+  });
+  for (const name of ["shell", "patch", "subagent"]) {
+    const started = translator.translate(start("s", `tool:${name}`, name, { input: "PRIVATE INPUT" }));
+    assert.equal(started.length, 1);
+    assert.deepEqual(started[0]!.msg, { type: "tool_start", name, toolId: `tool:${name}` });
+  }
+  assert.deepEqual(translator.translate(start("s", "tool:shell", "shell")), [], "called after start does not duplicate the card");
+  assert.deepEqual(translator.translate(start("s", "tool:shell", "", { input: "PRIVATE" })), [], "name-less called is inert");
+  const failed = translator.translate(end("s", "tool:shell", "failed", { result: "PRIVATE RESULT", error: "PRIVATE ERROR" }));
+  assert.deepEqual(failed[0]!.msg, { type: "tool_end", name: "shell", toolId: "tool:shell", summary: "Failed" });
+  assert.deepEqual(translator.translate(end("s", "tool:shell", "failed")), [], "replayed terminal identity is deduplicated");
+  assert.deepEqual(translator.translate(end("other", "tool:patch", "success")), [], "identity is session-scoped");
+  const successful = translator.translate(end("s", "tool:patch", "success"));
+  assert.deepEqual(successful[0]!.msg, { type: "tool_end", name: "patch", toolId: "tool:patch", summary: "Completed" });
+  assert.deepEqual(translator.translate(end("s", "tool:subagent", "finished")), [
+    { sessionId: "s", msg: { type: "tool_end", name: "subagent", toolId: "tool:subagent", summary: "Finished" } },
+  ]);
+  assert.doesNotMatch(JSON.stringify([failed, successful]), /PRIVATE|input|result|error/);
+
+  const quiet = new OpencodeEventTranslator();
+  assert.deepEqual(quiet.translate(start("s", "tool:read-1", "read")), []);
+  assert.deepEqual(quiet.translate(end("s", "tool:read-1", "success")), []);
+
+  const bounded = new OpencodeEventTranslator();
+  for (let n = 0; n < 129; n++) bounded.translate(start("s", `tool:${n}`, "shell"));
+  assert.deepEqual(bounded.translate(end("s", "tool:0", "success")), [], "old active identities are evicted");
+  assert.equal(bounded.translate(end("s", "tool:128", "success"))[0]?.msg.type, "tool_end");
+});
+
 test("session.status busy/idle and session.idle map to status messages", () => {
   const t = new OpencodeEventTranslator();
   assert.deepEqual(t.translate({ type: "session.status", properties: { sessionID: "s1", status: { type: "busy" } } }), [

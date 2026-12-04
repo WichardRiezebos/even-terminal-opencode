@@ -11,6 +11,54 @@ export interface BridgeServerOptions {
   token: string;
 }
 
+export const ADDRESS_RETRY_INTERVAL_MS = 5_000;
+
+/** Attempt once immediately, then retry only address-not-available failures in the background. */
+export async function listenWithAddressRetry(
+  attempt: () => Promise<void>,
+  callbacks: {
+    onBound: () => void;
+    onUnavailable: () => void;
+    onFatal: (error: NodeJS.ErrnoException) => void;
+  },
+  retryIntervalMs = ADDRESS_RETRY_INTERVAL_MS,
+): Promise<() => void> {
+  try {
+    await attempt();
+    callbacks.onBound();
+    return () => {};
+  } catch (error) {
+    const err = error as NodeJS.ErrnoException;
+    if (err.code !== "EADDRNOTAVAIL") throw err;
+    callbacks.onUnavailable();
+  }
+
+  let active = true;
+  let attempting = false;
+  const timer = setInterval(() => {
+    if (!active || attempting) return;
+    attempting = true;
+    void attempt().then(() => {
+      if (!active) return;
+      active = false;
+      clearInterval(timer);
+      callbacks.onBound();
+    }).catch((error: NodeJS.ErrnoException) => {
+      if (active && error.code !== "EADDRNOTAVAIL") {
+        active = false;
+        clearInterval(timer);
+        callbacks.onFatal(error);
+      }
+    }).finally(() => {
+      attempting = false;
+    });
+  }, retryIntervalMs);
+  return () => {
+    active = false;
+    clearInterval(timer);
+  };
+}
+
 const DECISIONS: ReadonlySet<string> = new Set(["allow", "allowAlways", "deny"]);
 
 function json(res: ServerResponse, status: number, body: unknown): void {
@@ -48,7 +96,8 @@ export function createBridgeServer(opts: BridgeServerOptions): Server {
       const durationMs = Number(process.hrtime.bigint() - startedAt) / 1_000_000;
       // SSE streams "finish" only on close; skip their completion noise
       if (req.url?.includes("/api/events")) return;
-      console.log(`${res.statusCode} ${req.method} ${req.url} ${durationMs.toFixed(1)}ms`);
+      const path = new URL(req.url ?? "/", "http://localhost").pathname;
+      console.log(`${res.statusCode} ${req.method} ${path} ${durationMs.toFixed(1)}ms`);
     });
     void handle(req, res).catch((err: Error) => {
       if (!res.headersSent) json(res, 500, { error: err.message });
@@ -216,7 +265,7 @@ export function createBridgeServer(opts: BridgeServerOptions): Server {
     if (req.method === "POST" && path === "/api/question-response") {
       const body = await readBody(req);
       const sessionId = typeof body.sessionId === "string" ? body.sessionId : "";
-      const answer = typeof body.answer === "string" ? body.answer : "skip";
+      const answer = body.answer;
       if (!sessionId) {
         json(res, 400, { error: "Missing 'sessionId'" });
         return;
@@ -225,8 +274,13 @@ export function createBridgeServer(opts: BridgeServerOptions): Server {
         json(res, 404, { error: "Session not found" });
         return;
       }
-      provider.respondQuestion(sessionId, answer);
-      json(res, 200, { ok: true });
+      try {
+        const status = await provider.respondQuestion(sessionId, answer);
+        json(res, status ?? 200, { ok: true });
+      } catch (error) {
+        const status = (error as { statusCode?: number }).statusCode ?? 502;
+        json(res, status, { error: status >= 500 ? "Question response was not accepted" : (error as Error).message });
+      }
       return;
     }
 

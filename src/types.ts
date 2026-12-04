@@ -104,7 +104,7 @@ export interface EvenProvider {
     provider: string;
   }>;
   respondPermission(id: string, decision: string): void;
-  respondQuestion(id: string, answer: string): void;
+  respondQuestion(id: string, answer: unknown): void | Promise<void | number>;
   interrupt(id: string): void;
   getStatus(id: string): { state: string; provider: string } | null;
 }

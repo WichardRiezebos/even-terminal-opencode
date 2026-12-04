@@ -157,6 +157,11 @@ export class OpencodeEventTranslator {
   private lastText = new Map<string, string>();
   /** `${sessionId}:${callID}` -> tool name (for tool_end pairing) */
   private toolNames = new Map<string, string>();
+  /** Completed native identities suppress replayed terminal events. */
+  private completedNativeTools = new Set<string>();
+  private completedNativeToolFifo: string[] = [];
+  /** Native active calls have an insertion-time bound independent of prune(). */
+  private nativeToolNames = new Map<string, string>();
   /** `${sessionId}:${messageId}:${partId}` -> part type (text vs reasoning vs tool) */
   private partTypes = new Map<string, string>();
   /** messageID -> role, so the user's own messages don't stream as text */
@@ -187,6 +192,9 @@ export class OpencodeEventTranslator {
         if (mid && role) this.messageRoles.set(mid, role);
         return [];
       }
+      case "native.tool.started":
+      case "native.tool.ended":
+        return this.nativeTool(props, event.type === "native.tool.started");
       case "session.status": {
         const sessionId = str(props.sessionID) || this.fallbackSessionId;
         const status = rec(props.status);
@@ -237,6 +245,46 @@ export class OpencodeEventTranslator {
       default:
         return [];
     }
+  }
+
+  private nativeTool(props: Record<string, unknown>, starting: boolean): Array<Translated> {
+    const sessionId = str(props.sessionID);
+    const toolId = str(props.toolUseID);
+    const suppliedName = str(props.name);
+    if (!sessionId || !toolId) return [];
+    const key = JSON.stringify([sessionId, toolId]);
+    if (starting) {
+      if (this.completedNativeTools.has(key)) return [];
+      const existing = this.nativeToolNames.get(key);
+      if (existing) return [];
+      if (!suppliedName) return [];
+      this.nativeToolNames.set(key, suppliedName);
+      if (this.nativeToolNames.size > 128) {
+        const oldest = this.nativeToolNames.keys().next().value;
+        if (oldest !== undefined) this.nativeToolNames.delete(oldest);
+      }
+      if (!this.verboseTools && QUIET_TOOLS.has(suppliedName.toLowerCase())) return [];
+      return [
+        ...this.closeBlock(sessionId),
+        { sessionId, msg: { type: "tool_start", name: suppliedName, toolId } },
+      ];
+    }
+    if (this.completedNativeTools.has(key)) return [];
+    const name = this.nativeToolNames.get(key);
+    if (!name) return [];
+    this.nativeToolNames.delete(key);
+    this.completedNativeTools.add(key);
+    this.completedNativeToolFifo.push(key);
+    if (this.completedNativeToolFifo.length > 128) {
+      this.completedNativeTools.delete(this.completedNativeToolFifo.shift()!);
+    }
+    if (!this.verboseTools && QUIET_TOOLS.has(name.toLowerCase())) return [];
+    const status = str(props.status);
+    const summary = status === "failed" ? "Failed" : status === "success" ? "Completed" : "Finished";
+    return [{
+      sessionId,
+      msg: { type: "tool_end", name, toolId, summary },
+    }];
   }
 
   /** Incremental text streaming (current opencode). */
@@ -407,6 +455,15 @@ export class OpencodeEventTranslator {
   prune(maxParts = 512, maxTools = 128): void {
     trimMap(this.lastText, maxParts);
     trimMap(this.toolNames, maxTools);
+    while (this.nativeToolNames.size > maxTools) {
+      const oldest = this.nativeToolNames.keys().next().value;
+      if (oldest === undefined) break;
+      this.nativeToolNames.delete(oldest);
+    }
+    while (this.completedNativeToolFifo.length > maxTools) {
+      const oldest = this.completedNativeToolFifo.shift()!;
+      this.completedNativeTools.delete(oldest);
+    }
     trimMap(this.partTypes, maxParts);
     trimMap(this.blockState, 64);
   }
