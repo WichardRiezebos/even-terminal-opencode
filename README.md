@@ -189,6 +189,8 @@ npm run typecheck
   enumerated string field. Snapshot recovery for native forms, multiselect,
   custom/free-text choices, and optional notes are not supported. A native card
   not shown live by the G2 may require leaving and reopening the session.
+  See [Answering OpenCode questions on the Even G2](docs/g2-question-answering.md)
+  for the workaround and physical test results.
 - Presenting as provider `claude` is cosmetic; the model shown in the app
   comes from the most recent session's model.
 - Direct LAN HTTP is unencrypted; reserve it for trusted Wi-Fi. Tailscale is
