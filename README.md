@@ -105,7 +105,10 @@ available if the secondary one is offline.
 - **Permission approval**: pending opencode permissions surface as
   `permission_request`; tap the ring to allow, tap-and-hold style options for
   always-allow / deny (mapped to opencode's `once` / `always` / `reject`)
-- **Voice / quick replies**: become `prompt_async` messages on the session
+- **Voice / quick replies**: are enqueued on the session through OpenCode's
+  V2 `POST /api/session/{id}/prompt` endpoint; the bridge reports success only
+  after OpenCode returns the accepted inbox record. This acknowledges enqueueing,
+  not that the agent has received or acted on the prompt
 - **Interrupt**: stop a running turn from the glasses
 - **History**: recent transcript per session
 
@@ -145,7 +148,8 @@ Message types rendered by the glasses (verified against the vendored
 - `GET /api/session[?directory=]` — sessions (merged across project servers)
 - `GET /api/session-activity` — busy/idle map
 - `GET /api/session/{id}/message` — transcript/history
-- `POST /api/session/{id}/prompt_async` — non-blocking prompt
+- `POST /api/session/{id}/prompt` — enqueue a prompt with `{text}`; the V2
+  HTTP 200 inbox record acknowledges enqueueing, not agent receipt or execution
 - `GET /api/permission` — pending permission requests
 - `POST /api/session/{id}/permission/{requestID}/reply` — `{response: once|always|reject}`
 - `POST /api/session/{id}/question/{requestID}/reply|reject`

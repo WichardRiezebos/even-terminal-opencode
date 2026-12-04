@@ -254,7 +254,7 @@ export class OpenChamberClient {
 
   private async request<T>(
     path: string,
-    init: RequestInit & { timeoutMs?: number } = {},
+    init: RequestInit & { timeoutMs?: number; expectedStatus?: number } = {},
   ): Promise<T> {
     const controller = new AbortController();
     const timer = setTimeout(
@@ -262,15 +262,20 @@ export class OpenChamberClient {
       init.timeoutMs ?? DEFAULT_TIMEOUT_MS,
     );
     try {
+      const { timeoutMs: _timeoutMs, expectedStatus, ...requestInit } = init;
       const res = await this.fetchImpl(`${this.base}${path}`, {
-        ...init,
+        ...requestInit,
         signal: controller.signal,
         headers: {
           Accept: "application/json",
-          ...(init.body ? { "Content-Type": "application/json" } : {}),
-          ...init.headers,
+          ...(requestInit.body ? { "Content-Type": "application/json" } : {}),
+          ...requestInit.headers,
         },
       });
+      if (expectedStatus !== undefined && res.status !== expectedStatus) {
+        await res.body?.cancel();
+        throw new Error(`OpenChamber ${requestInit.method ?? "GET"} ${path} -> HTTP ${res.status}`);
+      }
       if (!res.ok) {
         throw new Error(`OpenChamber ${init.method ?? "GET"} ${path} -> HTTP ${res.status}`);
       }
@@ -320,28 +325,35 @@ export class OpenChamberClient {
     return collection(response, "messages", normalizeMessage).reverse();
   }
 
-  /** Fire-and-forget prompt (204). Streaming arrives via the event stream. */
-  promptAsync(
+  /** Enqueue a prompt on the primary OpenCode server and return its inbox ID. */
+  enqueuePrompt(
     sessionId: string,
     text: string,
     directory?: string,
-    model?: { providerID: string; modelID: string },
-    agent?: string,
-  ): Promise<void> {
+  ): Promise<{ id: string; sessionID: string; type: "user" }> {
     const qs = directory ? `?directory=${encodeURIComponent(directory)}` : "";
-    return this.request<void>(
-      `/api/session/${encodeURIComponent(sessionId)}/prompt_async${qs}`,
+    return this.request<{ data?: unknown }>(
+      `/api/session/${encodeURIComponent(sessionId)}/prompt${qs}`,
       {
         method: "POST",
-        body: JSON.stringify({
-          parts: [{ type: "text", text }],
-          ...(model ? { model } : {}),
-          ...(agent ? { agent } : {}),
-        }),
+        body: JSON.stringify({ text }),
         headers: { "Content-Type": "application/json" },
         timeoutMs: 15000,
-      },
-    );
+        expectedStatus: 200,
+      } as RequestInit & { timeoutMs?: number; expectedStatus: number },
+    ).then((response) => {
+      const data = response.data;
+      if (
+        typeof data !== "object" || data === null ||
+        typeof (data as { id?: unknown }).id !== "string" ||
+        !(data as { id: string }).id.trim() ||
+        (data as { sessionID?: unknown }).sessionID !== sessionId ||
+        (data as { type?: unknown }).type !== "user"
+      ) {
+        throw new Error("OpenChamber prompt: invalid inbox acknowledgement");
+      }
+      return data as { id: string; sessionID: string; type: "user" };
+    });
   }
 
   pendingPermissions(): Promise<OcPermission[]> {

@@ -38,8 +38,6 @@ export const PROVIDER_NAME = "claude";
 const MERGE_TTL_MS = 5_000;
 const SYNC_INTERVAL_MS = 30_000;
 const RUNNING_STATS_INTERVAL_MS = 10_000;
-const PENDING_PROMPT_ECHO_TTL_MS = 2_000;
-const MAX_PENDING_PROMPT_ECHOES = 128;
 const MAX_SEEN_INBOX_IDS = 4096;
 
 export interface OpencodeProviderOptions {
@@ -142,8 +140,6 @@ export function createOpencodeProvider(
   const eventIdFifo: string[] = [];
   const seenInboxIds = new Set<string>();
   const inboxIdFifo: string[] = [];
-  const pendingPromptEchoes = new Map<string, Array<{ expiresAt: number }>>();
-  let pendingPromptEchoCount = 0;
   const deduplicateEventIds = Boolean(opts.secondaryEvent);
   let syncTimer: ReturnType<typeof setInterval> | null = null;
   let statsTimer: ReturnType<typeof setInterval> | null = null;
@@ -202,6 +198,15 @@ export function createOpencodeProvider(
 
   function str(value: unknown): string {
     return typeof value === "string" ? value : "";
+  }
+
+  function publishInboxPrompt(sessionId: string, inboxId: string, text: string): void {
+    const inboxKey = `${sessionId}\0${inboxId}`;
+    if (seenInboxIds.has(inboxKey)) return;
+    seenInboxIds.add(inboxKey);
+    inboxIdFifo.push(inboxKey);
+    if (inboxIdFifo.length > MAX_SEEN_INBOX_IDS) seenInboxIds.delete(inboxIdFifo.shift()!);
+    emit(sessionId, { type: "user_prompt", text });
   }
 
   /** Cache usage from message.updated events for running_stats. */
@@ -266,13 +271,7 @@ export function createOpencodeProvider(
       const inboxId = str(event.properties.inboxID);
       const text = str(event.properties.text);
       if (!sessionId || !inboxId || !text.trim()) return;
-      const inboxKey = `${sessionId}\0${inboxId}`;
-      if (seenInboxIds.has(inboxKey)) return;
-      seenInboxIds.add(inboxKey);
-      inboxIdFifo.push(inboxKey);
-      if (inboxIdFifo.length > MAX_SEEN_INBOX_IDS) seenInboxIds.delete(inboxIdFifo.shift()!);
-      if (event.source === "primary" && consumePromptEcho(sessionId, text)) return;
-      emit(sessionId, { type: "user_prompt", text });
+      publishInboxPrompt(sessionId, inboxId, text);
       return;
     }
     if (event.type === "message.updated") trackUsage(event);
@@ -314,62 +313,6 @@ export function createOpencodeProvider(
     if (event.type === "permission.asked" || event.type === "question.asked") {
       scheduleAskResync(); // catch auto-accept filtered siblings via REST
     }
-  }
-
-  function consumePromptEcho(sessionId: string, text: string): boolean {
-    const key = `${sessionId}\0${text}`;
-    const entries = pendingPromptEchoes.get(key);
-    if (!entries) return false;
-    const now = Date.now();
-    for (let i = entries.length - 1; i >= 0; i--) {
-      if (entries[i]!.expiresAt > 0 && entries[i]!.expiresAt <= now) {
-        entries.splice(i, 1);
-        pendingPromptEchoCount--;
-      }
-    }
-    if (!entries.length) {
-      pendingPromptEchoes.delete(key);
-      return false;
-    }
-    const eligible = entries.findIndex((entry) => entry.expiresAt > 0);
-    if (eligible === -1) return false;
-    entries.splice(eligible, 1);
-    pendingPromptEchoCount--;
-    if (!entries.length) pendingPromptEchoes.delete(key);
-    return true;
-  }
-
-  function rememberPromptEcho(sessionId: string, text: string): { accept: () => void; remove: () => void } {
-    const key = `${sessionId}\0${text}`;
-    const entry = { expiresAt: 0 };
-    const entries = pendingPromptEchoes.get(key) ?? [];
-    entries.push(entry);
-    pendingPromptEchoes.set(key, entries);
-    pendingPromptEchoCount++;
-    while (pendingPromptEchoCount > MAX_PENDING_PROMPT_ECHOES) {
-      const first = pendingPromptEchoes.entries().next().value as [string, typeof entries] | undefined;
-      if (!first) break;
-      const [oldKey, oldEntries] = first;
-      oldEntries.shift();
-      pendingPromptEchoCount--;
-      if (!oldEntries.length) pendingPromptEchoes.delete(oldKey);
-    }
-    const remove = () => {
-      const current = pendingPromptEchoes.get(key);
-      const index = current?.indexOf(entry) ?? -1;
-      if (index !== -1) {
-        current!.splice(index, 1);
-        pendingPromptEchoCount--;
-        if (!current!.length) pendingPromptEchoes.delete(key);
-      }
-    };
-    return {
-      accept: () => {
-        const current = pendingPromptEchoes.get(key);
-        if (current?.includes(entry)) entry.expiresAt = Date.now() + PENDING_PROMPT_ECHO_TTL_MS;
-      },
-      remove,
-    };
   }
 
   /** Store the request id so ring replies know where to POST. */
@@ -727,22 +670,8 @@ export function createOpencodeProvider(
       }
       const session = knownSessions.get(sessionId);
       const directory = session?.directory ?? cwd;
-      emit(sessionId, { type: "user_prompt", text });
-      const echoText = capPromptText(text);
-      const pendingEcho = rememberPromptEcho(sessionId, echoText);
-      try {
-        await oc.promptAsync(
-        sessionId,
-        text,
-        directory,
-        session?.model ? { providerID: session.model.providerID, modelID: session.model.id } : undefined,
-        session?.agent,
-        );
-        pendingEcho.accept();
-      } catch (error) {
-        pendingEcho.remove();
-        throw error;
-      }
+      const acknowledgement = await oc.enqueuePrompt(sessionId, text, directory);
+      publishInboxPrompt(sessionId, acknowledgement.id, capPromptText(text));
       busySessions.add(sessionId);
       if (!busySince.has(sessionId)) busySince.set(sessionId, Date.now());
       startStatsTimer();
@@ -871,8 +800,6 @@ export function createOpencodeProvider(
       eventIdFifo.length = 0;
       seenInboxIds.clear();
       inboxIdFifo.length = 0;
-      pendingPromptEchoes.clear();
-      pendingPromptEchoCount = 0;
       if (syncTimer) clearInterval(syncTimer);
       syncTimer = null;
       if (statsTimer) clearInterval(statsTimer);

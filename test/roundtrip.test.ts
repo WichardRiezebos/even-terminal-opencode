@@ -11,7 +11,7 @@ import { normalizeQuestionForm } from "../src/questions.ts";
 
 interface Stub {
   url: string;
-  requests: Array<{ path: string; body: unknown; authorization?: string }>;
+  requests: Array<{ path: string; query?: string; body: unknown; authorization?: string }>;
   setSessions(list: unknown): void;
   setPermissions(list: unknown[]): void;
   setQuestions(list: unknown[]): void;
@@ -19,6 +19,7 @@ interface Stub {
   setProject2Sessions(list: unknown): void;
   createdSessions: Array<{ id: string }>;
   setMessages(list: unknown): void;
+  setPromptResponse(status: number, body?: unknown): void;
   pushEvent(payload: unknown): void;
   waitEventReady(): Promise<void>;
   holdPromptResponses(): void;
@@ -32,7 +33,7 @@ interface Stub {
 }
 
 function startStub(eventStatus = 200): Promise<Stub> {
-  const requests: Array<{ path: string; body: unknown; authorization?: string }> = [];
+  const requests: Array<{ path: string; query?: string; body: unknown; authorization?: string }> = [];
   let sessions: unknown[] = [];
   let permissions: unknown[] = [];
   let questions: unknown[] = [];
@@ -44,7 +45,8 @@ function startStub(eventStatus = 200): Promise<Stub> {
   let resolveEventReady!: () => void;
   const eventReady = new Promise<void>((resolve) => (resolveEventReady = resolve));
   let holdPrompts = false;
-  const heldPrompts: ServerResponse[] = [];
+  const heldPrompts: Array<{ response: ServerResponse; status: number; body: unknown }> = [];
+  let promptResponseOverride: { status: number; body: unknown } | null = null;
   let holdForms = false;
   const heldForms: ServerResponse[] = [];
   const formWaiters: Array<{ count: number; resolve: () => void }> = [];
@@ -59,8 +61,12 @@ function startStub(eventStatus = 200): Promise<Stub> {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(chunk as Buffer);
     const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : {};
-    requests.push({ path: url.pathname, body, authorization: req.headers.authorization });
+    requests.push({ path: url.pathname, query: url.search, body, authorization: req.headers.authorization });
 
+    if (url.pathname.endsWith("/prompt_async")) {
+      res.writeHead(404).end();
+      return;
+    }
     if (url.pathname === "/api/session" && req.method === "GET") {
       const dir = url.searchParams.get("directory");
       if (dir === "/tmp/project2") return send(res, project2Sessions);
@@ -91,15 +97,6 @@ function startStub(eventStatus = 200): Promise<Stub> {
       createdSessions.push({ id: "ses_new1" });
       return send(res, { id: "ses_new1", title: "New chat", directory: "/tmp/project" });
     }
-    if (url.pathname.endsWith("/prompt_async") && holdPrompts) {
-      heldPrompts.push(res);
-      for (let i = promptWaiters.length - 1; i >= 0; i--) {
-        if (heldPrompts.length >= promptWaiters[i]!.count) {
-          promptWaiters.splice(i, 1)[0]!.resolve();
-        }
-      }
-      return;
-    }
     if (url.pathname.includes("/form/") && url.pathname.endsWith("/reply") && holdForms) {
       heldForms.push(res);
       for (let i = formWaiters.length - 1; i >= 0; i--) {
@@ -109,6 +106,28 @@ function startStub(eventStatus = 200): Promise<Stub> {
     }
     if (url.pathname.includes("/form/") && url.pathname.endsWith("/reply")) {
       res.writeHead(204).end();
+      return;
+    }
+    if (/^\/api\/session\/[^/]+\/prompt$/.test(url.pathname) && req.method === "POST") {
+      const sessionID = decodeURIComponent(url.pathname.split("/")[3]!);
+      const inboxNumber = requests.filter((entry) => entry.path.endsWith("/prompt")).length;
+      if (typeof body.text !== "string" || Object.keys(body).length !== 1) {
+        res.writeHead(400).end();
+        return;
+      }
+      const result = promptResponseOverride ?? {
+        status: 200,
+        body: { data: { id: `inbox-${inboxNumber}`, sessionID, type: "user" } },
+      };
+      promptResponseOverride = null;
+      if (holdPrompts) {
+        heldPrompts.push({ response: res, ...result });
+        for (let i = promptWaiters.length - 1; i >= 0; i--) {
+          if (heldPrompts.length >= promptWaiters[i]!.count) promptWaiters.splice(i, 1)[0]!.resolve();
+        }
+        return;
+      }
+      res.writeHead(result.status, { "Content-Type": "application/json" }).end(JSON.stringify(result.body));
       return;
     }
     // capture reply routes, then ack
@@ -133,6 +152,9 @@ function startStub(eventStatus = 200): Promise<Stub> {
         setProject2Sessions: (l) => (project2Sessions = l as unknown[]),
         createdSessions,
         setMessages: (l) => (messages = l as unknown[]),
+        setPromptResponse: (status, responseBody = { data: { id: "inbox-override", sessionID: "ses1", type: "user" } }) => {
+          promptResponseOverride = { status, body: responseBody };
+        },
         pushEvent: (payload) => {
           for (const client of sseClients) client.write(`data: ${JSON.stringify({ payload })}\n\n`);
         },
@@ -145,9 +167,9 @@ function startStub(eventStatus = 200): Promise<Stub> {
               promptWaiters.push({ count, resolve: () => { clearTimeout(timer); resolve(); } });
             }),
         releasePromptResponse: (index) => {
-          const response = heldPrompts.splice(index, 1)[0];
-          if (!response) throw new Error(`no held prompt response at index ${index}`);
-          send(response, { ok: true });
+          const held = heldPrompts.splice(index, 1)[0];
+          if (!held) throw new Error(`no held prompt response at index ${index}`);
+          held.response.writeHead(held.status, { "Content-Type": "application/json" }).end(JSON.stringify(held.body));
         },
         holdFormResponses: () => { holdForms = true; },
         waitHeldFormResponses: (count) => heldForms.length >= count
@@ -449,10 +471,12 @@ test("even-app flow: prompt streams user_prompt + busy, upstream deltas become t
     assert.equal(promptRes.json.ok, true);
     assert.equal(promptRes.json.sessionId, "ses1");
 
-    // bridge -> OpenChamber used prompt_async
-    const promptCall = rig.stub.requests.find((r) => r.path === "/api/session/ses1/prompt_async");
+    // bridge -> OpenChamber used the V2 prompt route and plain-text schema
+    const promptCall = rig.stub.requests.find((r) => r.path === "/api/session/ses1/prompt");
     assert.ok(promptCall);
-    assert.deepEqual((promptCall.body as { parts: unknown }).parts, [{ type: "text", text: "do the thing" }]);
+    assert.deepEqual(promptCall.body, { text: "do the thing" });
+    assert.equal(rig.stub.requests.filter((r) => r.path.endsWith("/prompt")).length, 1);
+    assert.equal(rig.secondaryStub, undefined, "the prompt is submitted only to the configured primary");
 
     // upstream stream -> deltas
     rig.stub.pushEvent({
@@ -552,6 +576,31 @@ test("prompt without text is rejected", async () => {
     assert.equal(res.status, 400);
   } finally {
     await rig.close();
+  }
+});
+
+test("prompt rejection, unexpected 2xx and malformed 200 never publish local success", async () => {
+  const cases = [
+    { status: 503, body: { error: "unavailable" } },
+    { status: 201, body: { data: { id: "inbox-created", sessionID: "ses1", type: "user" } } },
+    { status: 200, body: { data: { id: "inbox-malformed", sessionID: "other", type: "user" } } },
+    { status: 200, body: { data: { id: "  ", sessionID: "ses1", type: "user" } } },
+  ];
+  for (const scenario of cases) {
+    const rig = await startRig();
+    try {
+      rig.stub.setSessions([SESSION_ROW]);
+      await rig.provider.syncNow();
+      rig.stub.setPromptResponse(scenario.status, scenario.body);
+      const result = await post(`${rig.bridgeUrl}/api/prompt`, { sessionId: "ses1", text: "must not appear" });
+      assert.notEqual(result.status, 202, `HTTP ${scenario.status} must not acknowledge the G2 request`);
+      const replay = await (await fetch(`${rig.bridgeUrl}/api/messages?sessionId=ses1&token=testtoken`)).json() as {
+        messages: Array<Record<string, unknown>>;
+      };
+      assert.equal(replay.messages.some((message) => message.type === "user_prompt" || message.type === "status" && message.state === "busy"), false);
+    } finally {
+      await rig.close();
+    }
   }
 });
 
@@ -1197,7 +1246,7 @@ test("native action tools stream while open", async () => {
   }
 });
 
-test("native prompt echo is primary-only and distinct inbox IDs remain visible", async () => {
+test("acknowledged prompt deduplicates its exact inbox ID; distinct inboxes remain visible", async () => {
   const rig = await startRig(true);
   try {
     rig.stub.setSessions([SESSION_ROW]);
@@ -1222,12 +1271,18 @@ test("native prompt echo is primary-only and distinct inbox IDs remain visible",
     await rig.stub.waitEventReady();
     await rig.secondaryStub!.waitEventReady();
     await rig.provider.prompt("ses1", "same prompt");
+    const promptWrites = (stub: Stub) => stub.requests.filter((request) =>
+      request.path.endsWith("/prompt") || request.path.endsWith("/prompt_async"),
+    ).length;
+    assert.equal(promptWrites(rig.stub), 1, "the bridge submits one prompt to the primary");
+    assert.equal(promptWrites(rig.secondaryStub!), 0, "the bridge never submits prompts to the secondary");
     const inbox = (id: string) => ({
       id: `event-${id}`,
       type: "session.inbox.enqueued",
       data: { sessionID: "ses1", inboxID: id, item: { type: "user", payload: { text: "same prompt" } } },
     });
-    rig.stub.pushEvent(inbox("primary-echo"));
+    rig.stub.pushEvent(inbox("inbox-1"));
+    rig.secondaryStub!.pushEvent(inbox("inbox-1"));
     rig.stub.pushEvent(inbox("primary-distinct"));
     rig.secondaryStub!.pushEvent(inbox("secondary-distinct"));
     await Promise.race([promptsSeen, phase.then(() => { throw new Error("SSE ended before prompts arrived"); })]);
@@ -1240,19 +1295,20 @@ test("native prompt echo is primary-only and distinct inbox IDs remain visible",
   }
 });
 
-test("concurrent identical prompts match only accepted per-request echoes", async () => {
+test("concurrent identical prompts correlate by exact inbox IDs across either event order", async () => {
   const rig = await startRig();
   try {
     rig.stub.setSessions([SESSION_ROW]);
     await rig.provider.syncNow();
     rig.stub.holdPromptResponses();
     let ready!: () => void;
-    let resolveThird!: () => void;
-    let resolveFourth!: () => void;
+    let resolvePreAck!: (message: Record<string, unknown>) => void;
+    let resolveUnrelated!: () => void;
     const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
-    const thirdPrompt = new Promise<void>((resolve) => (resolveThird = resolve));
-    const fourthPrompt = new Promise<void>((resolve) => (resolveFourth = resolve));
+    const preAckPrompt = new Promise<Record<string, unknown>>((resolve) => (resolvePreAck = resolve));
+    const unrelatedPrompt = new Promise<void>((resolve) => (resolveUnrelated = resolve));
     let promptCount = 0;
+    let secondCompleted = false;
     const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
       until: (message) => message.type === "text_delta",
       timeoutMs: 5000,
@@ -1260,55 +1316,59 @@ test("concurrent identical prompts match only accepted per-request echoes", asyn
       onMessage: (message) => {
         if (message.type === "user_prompt") {
           promptCount++;
-          if (promptCount >= 3) resolveThird();
-          if (promptCount >= 4) resolveFourth();
+          if (message.text === "concurrent same" && promptCount === 1) resolvePreAck(message);
+          if (message.text === "concurrent same" && promptCount === 2) resolveUnrelated();
         }
       },
     });
     await Promise.race([subscriberReady, phase.then(() => { throw new Error("SSE ended before ready"); })]);
     await rig.stub.waitEventReady();
     const first = rig.provider.prompt("ses1", "concurrent same");
-    const second = rig.provider.prompt("ses1", "concurrent same");
+    const second = rig.provider.prompt("ses1", "concurrent same").then((value) => {
+      secondCompleted = true;
+      return value;
+    });
     await rig.stub.waitHeldPromptResponses(2);
+    rig.stub.pushEvent({
+      id: "event-before-ack",
+      type: "session.inbox.enqueued",
+      data: { sessionID: "ses1", inboxID: "inbox-2", item: { type: "user", payload: { text: "concurrent same" } } },
+    });
+    const canonicalBeforeAck = await Promise.race([
+      preAckPrompt,
+      phase.then(() => { throw new Error("SSE ended before pre-ack canonical prompt"); }),
+    ]);
+    assert.equal(canonicalBeforeAck.type, "user_prompt");
+    assert.equal(canonicalBeforeAck.text, "concurrent same");
+    assert.equal(secondCompleted, false, "inbox-2 was observed while its HTTP response was still held");
     rig.stub.releasePromptResponse(1);
     await second;
     rig.stub.pushEvent({
-      id: "concurrent-echo",
+      id: "different-inbox-same-text",
       type: "session.inbox.enqueued",
-      data: { sessionID: "ses1", inboxID: "concurrent-echo", item: { type: "user", payload: { text: "concurrent same" } } },
+      data: { sessionID: "ses1", inboxID: "independent", item: { type: "user", payload: { text: "concurrent same" } } },
     });
-    rig.stub.pushEvent({
-      id: "while-first-pending",
-      type: "session.inbox.enqueued",
-      data: { sessionID: "ses1", inboxID: "while-first-pending", item: { type: "user", payload: { text: "concurrent same" } } },
-    });
-    await Promise.race([thirdPrompt, phase.then(() => { throw new Error("SSE ended before pre-acceptance prompt"); })]);
+    await Promise.race([unrelatedPrompt, phase.then(() => { throw new Error("SSE ended before unrelated prompt"); })]);
     rig.stub.releasePromptResponse(0);
     await first;
     rig.stub.pushEvent({
-      id: "first-local-echo",
+      id: "event-after-ack",
       type: "session.inbox.enqueued",
-      data: { sessionID: "ses1", inboxID: "first-local-echo", item: { type: "user", payload: { text: "concurrent same" } } },
+      data: { sessionID: "ses1", inboxID: "inbox-1", item: { type: "user", payload: { text: "concurrent same" } } },
     });
-    rig.stub.pushEvent({
-      id: "after-echoes",
-      type: "session.inbox.enqueued",
-      data: { sessionID: "ses1", inboxID: "after-echoes", item: { type: "user", payload: { text: "concurrent same" } } },
-    });
-    await Promise.race([fourthPrompt, phase.then(() => { throw new Error("SSE ended before distinct prompt"); })]);
     rig.stub.pushEvent({
       id: "after-concurrent-prompts-delta",
       type: "session.text.delta",
       data: { sessionID: "ses1", assistantMessageID: "assistant", ordinal: 0, delta: "reply" },
     });
     const seen = await phase;
-    assert.equal(seen.filter((message) => message.type === "user_prompt").length, 4);
+    assert.equal(seen.filter((message) => message.type === "user_prompt").length, 3);
   } finally {
     await rig.close();
   }
 });
 
-test("same-text inbox event before prompt acceptance stays visible", async () => {
+test("unrelated identical-text inbox event stays visible before prompt acceptance", async () => {
   const rig = await startRig();
   try {
     rig.stub.setSessions([SESSION_ROW]);
@@ -1318,14 +1378,11 @@ test("same-text inbox event before prompt acceptance stays visible", async () =>
     let resolveNativePrompt!: () => void;
     const subscriberReady = new Promise<void>((resolve) => (ready = resolve));
     const nativePromptSeen = new Promise<void>((resolve) => (resolveNativePrompt = resolve));
-    let promptCount = 0;
     const phase = collectSse(`${rig.bridgeUrl}/api/events?sessionId=ses1&needReplay=true&token=testtoken`, {
       until: (message) => message.type === "text_delta",
       timeoutMs: 3000,
       onReady: ready,
-      onMessage: (message) => {
-        if (message.type === "user_prompt" && ++promptCount === 2) resolveNativePrompt();
-      },
+      onMessage: (message) => { if (message.type === "user_prompt") resolveNativePrompt(); },
     });
     await Promise.race([subscriberReady, phase.then(() => { throw new Error("SSE ended before ready"); })]);
     await rig.stub.waitEventReady();
@@ -1381,8 +1438,10 @@ test("new session from the glasses: prompt without sessionId creates one", async
     assert.equal(res.status, 202);
     assert.equal(res.json.sessionId, "ses_new1");
     await new Promise((r) => setTimeout(r, 50));
-    const promptCall = rig.stub.requests.find((r) => r.path === "/api/session/ses_new1/prompt_async");
-    assert.ok(promptCall, "expected prompt_async on the new session");
+    const promptCall = rig.stub.requests.find((r) => r.path === "/api/session/ses_new1/prompt");
+    assert.ok(promptCall, "expected V2 prompt on the new session");
+    assert.deepEqual(promptCall.body, { text: "hello from the ring" });
+    assert.equal(promptCall.query, "?directory=%2Ftmp%2Fproject");
     assert.ok(rig.stub.createdSessions.length > 0, "expected session create request");
   } finally {
     await rig.close();
